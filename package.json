@@ -1,0 +1,59 @@
+{
+  "name": "openchamber-kanban-board",
+  "version": "1.0.0",
+  "description": "Turn prompt ideas into OpenChamber sessions and track them on a five-column Kanban board.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "check": "bunx openchamber-guest-check",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test src test",
+    "smoke": "bun run scripts/smoke.ts",
+    "verify": "bun run typecheck && bun test && bun run build && bun run check && bun run smoke"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.12.0"
+    },
+    "id": "kanban-board",
+    "name": "Kanban Board",
+    "icon": "icon.svg",
+    "contributes": {
+      "panel": {
+        "id": "kanban-board",
+        "name": "Kanban Board",
+        "icon": "icon.svg",
+        "entry": "panel/index.html"
+      },
+      "capabilities": [
+        "sessions"
+      ],
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "keepRunning": true
+      },
+      "sessionControl": {},
+      "sessionEvents": {
+        "events": [
+          "turn-started",
+          "turn-finished",
+          "turn-failed",
+          "permission-asked",
+          "question-asked"
+        ]
+      },
+      "marks": true
+    }
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.12.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
+  }
+}

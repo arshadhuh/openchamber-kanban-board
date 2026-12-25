@@ -1,0 +1,975 @@
+// Pure Kanban rules shared by the service and the panel. No Node or DOM APIs live here.
+
+export const SCHEMA_VERSION = 1 as const;
+
+export const COLUMNS = ['draft', 'ready', 'in-progress', 'review', 'done'] as const;
+export type Column = (typeof COLUMNS)[number];
+
+export const COLUMN_LABELS: Record<Column, string> = {
+  draft: 'Draft',
+  ready: 'Ready',
+  'in-progress': 'In Progress',
+  review: 'Review',
+  done: 'Done',
+};
+
+export const REVIEW_REASONS = ['needs-input', 'finished', 'failed'] as const;
+export type ReviewReason = (typeof REVIEW_REASONS)[number];
+
+export const REVIEW_REASON_LABELS: Record<ReviewReason, string> = {
+  'needs-input': 'Needs input',
+  finished: 'Finished',
+  failed: 'Failed',
+};
+
+export const START_ATTEMPT_STATES = ['starting', 'failed', 'interrupted'] as const;
+export type StartAttemptState = (typeof START_ATTEMPT_STATES)[number];
+
+export const SESSION_EVENT_TYPES = [
+  'turn-started',
+  'turn-finished',
+  'turn-failed',
+  'permission-asked',
+  'question-asked',
+] as const;
+export type LinkedSessionEventType = (typeof SESSION_EVENT_TYPES)[number];
+
+export const CHATS_SCOPE_ID = 'openchamber:chats';
+export const CHATS_SCOPE_LABEL = 'Chats';
+export const CHATS_SCOPE: ProjectScope = { id: CHATS_SCOPE_ID, label: CHATS_SCOPE_LABEL };
+
+export const TITLE_MAX = 200;
+export const PROMPT_MAX = 64_000;
+export const AGENT_MAX = 80;
+export const PROJECT_ID_MAX = 256;
+export const PROJECT_LABEL_MAX = 200;
+export const MODEL_PROVIDER_MAX = 128;
+export const MODEL_ID_MAX = 256;
+export const SESSION_ID_MAX = 256;
+export const DIRECTORY_MAX = 4096;
+export const START_ERROR_MAX = 2000;
+export const INTERRUPTED_START_MESSAGE =
+  'OpenChamber stopped while this start was in progress. Check your sessions for one that may have been created, then retry or return the card to Ready.';
+
+export type ProjectScope = {
+  id: string;
+  label: string;
+};
+
+export type ModelRef = {
+  providerID: string;
+  modelID: string;
+};
+
+export type StartAttempt = {
+  id: string;
+  state: StartAttemptState;
+  startedAt: number;
+  endedAt?: number;
+  error?: string;
+};
+
+export type Card = {
+  id: string;
+  title: string;
+  prompt: string;
+  column: Column;
+  project: ProjectScope;
+  model: ModelRef | null;
+  agent: string | null;
+  linkedSessionId: string | null;
+  linkedDirectory: string | null;
+  linkedAt: number | null;
+  reviewReason: ReviewReason | null;
+  startAttempt: StartAttempt | null;
+  createdAt: number;
+  updatedAt: number;
+  startedAt: number | null;
+  doneAt: number | null;
+  revision: number;
+};
+
+export type KanbanState = {
+  schemaVersion: typeof SCHEMA_VERSION;
+  lastUsedProject: ProjectScope | null;
+  cards: Card[];
+};
+
+export type StartPayload = {
+  cardId: string;
+  attemptId: string;
+  title: string;
+  prompt: string;
+  project: ProjectScope;
+  model: ModelRef | null;
+  agent: string | null;
+};
+
+export type HostStartInput = {
+  projectId: string;
+  title: string;
+  prompt: string;
+  model?: string;
+  agent?: string;
+};
+
+export type SessionStatus = 'idle' | 'busy' | 'waiting';
+
+export type ManualTarget = 'ready' | 'draft' | 'done';
+
+export class KanbanError extends Error {
+  readonly code: string;
+  readonly status: number;
+
+  constructor(code: string, message: string, status = 409) {
+    super(message);
+    this.name = 'KanbanError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export class StateFileError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StateFileError';
+  }
+}
+
+type Dict = Record<string, unknown>;
+
+export function isRecord(value: unknown): value is Dict {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(value: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function assertAllowedKeys(input: Dict, allowed: readonly string[], label: string): void {
+  for (const key of Object.keys(input)) {
+    if (!allowed.includes(key)) {
+      throw new KanbanError('VALIDATION', `Unknown field "${key}" on ${label}.`, 400);
+    }
+  }
+}
+
+export function emptyState(): KanbanState {
+  return { schemaVersion: SCHEMA_VERSION, lastUsedProject: null, cards: [] };
+}
+
+function cleanText(value: unknown, name: string, max: number): string {
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', `${name} must be text.`, 400);
+  const text = value.trim();
+  if (!text) throw new KanbanError('VALIDATION', `${name} is required.`, 400);
+  if (text.length > max) throw new KanbanError('VALIDATION', `${name} must be at most ${max} characters.`, 400);
+  return text;
+}
+
+export function cleanTitle(value: unknown): string {
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Title must be text.', 400);
+  const title = value.trim();
+  if (title.length > TITLE_MAX) {
+    throw new KanbanError('VALIDATION', `Title must be at most ${TITLE_MAX} characters.`, 400);
+  }
+  return title;
+}
+
+export function cleanPrompt(value: unknown): string {
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Prompt must be text.', 400);
+  if (value.length > PROMPT_MAX) {
+    throw new KanbanError('VALIDATION', `Prompt must be at most ${PROMPT_MAX.toLocaleString('en-US')} characters.`, 400);
+  }
+  return value;
+}
+
+export function cleanAgent(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Agent must be text.', 400);
+  const agent = value.trim();
+  if (agent.length > AGENT_MAX) {
+    throw new KanbanError('VALIDATION', `Agent must be at most ${AGENT_MAX} characters.`, 400);
+  }
+  return agent.length > 0 ? agent : null;
+}
+
+export function cleanModel(value: unknown): ModelRef | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) throw new KanbanError('VALIDATION', 'Model must be a provider and model ID.', 400);
+  return {
+    providerID: cleanText(value.providerID, 'Model provider ID', MODEL_PROVIDER_MAX),
+    modelID: cleanText(value.modelID, 'Model ID', MODEL_ID_MAX),
+  };
+}
+
+export function cleanProject(value: unknown): ProjectScope {
+  if (!isRecord(value)) throw new KanbanError('VALIDATION', 'Choose a project for this card.', 400);
+  const id = cleanText(value.id, 'Project ID', PROJECT_ID_MAX);
+  if (id === CHATS_SCOPE_ID) return { ...CHATS_SCOPE };
+  const label = cleanText(value.label, 'Project name', PROJECT_LABEL_MAX);
+  return { id, label };
+}
+
+export type ReadyProblem = {
+  field: 'title' | 'prompt' | 'project';
+  message: string;
+};
+
+export function readyProblems(input: { title: unknown; prompt: unknown; project: unknown }): ReadyProblem[] {
+  const problems: ReadyProblem[] = [];
+  const title = typeof input.title === 'string' ? input.title.trim() : '';
+  if (!title) problems.push({ field: 'title', message: 'Add a title first.' });
+  else if (title.length > TITLE_MAX) {
+    problems.push({ field: 'title', message: `Title must be at most ${TITLE_MAX} characters.` });
+  }
+  const prompt = typeof input.prompt === 'string' ? input.prompt : '';
+  if (!prompt.trim()) problems.push({ field: 'prompt', message: 'Add a prompt first.' });
+  else if (prompt.length > PROMPT_MAX) {
+    problems.push({ field: 'prompt', message: `Prompt must be at most ${PROMPT_MAX.toLocaleString('en-US')} characters.` });
+  }
+  try {
+    cleanProject(input.project);
+  } catch (error) {
+    problems.push({ field: 'project', message: error instanceof Error ? error.message : 'Choose a project for this card.' });
+  }
+  return problems;
+}
+
+function assertReadyRequirements(card: Card): void {
+  const problem = readyProblems(card)[0];
+  if (problem) throw new KanbanError('VALIDATION', problem.message, 400);
+}
+
+export function readExpectedRevision(input: Dict): number {
+  const value = input.expectedRevision;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new KanbanError('VALIDATION', "expectedRevision must be the card's current revision number.", 400);
+  }
+  return value;
+}
+
+function requireCard(state: KanbanState, cardId: string): Card {
+  const card = state.cards.find((entry) => entry.id === cardId);
+  if (!card) throw new KanbanError('NOT_FOUND', 'That card no longer exists.', 404);
+  return card;
+}
+
+function assertRevision(card: Card, expectedRevision: number): void {
+  if (card.revision !== expectedRevision) {
+    throw new KanbanError(
+      'REVISION_CONFLICT',
+      'This card changed since you last loaded it. The board was refreshed; review it and try again.',
+      409,
+    );
+  }
+}
+
+function touch(card: Card, now: number): void {
+  card.revision += 1;
+  card.updatedAt = now;
+}
+
+export type CreateCardInput = {
+  title?: unknown;
+  prompt?: unknown;
+  project?: unknown;
+};
+
+export function createCard(state: KanbanState, input: unknown, ctx: { now: number; id: string }): Card {
+  if (!isRecord(input)) throw new KanbanError('VALIDATION', 'Card data must be a JSON object.', 400);
+  assertAllowedKeys(input, ['title', 'prompt', 'project'], 'card');
+  const title = input.title === undefined ? '' : cleanTitle(input.title);
+  const prompt = input.prompt === undefined ? '' : cleanPrompt(input.prompt);
+  const project = input.project === undefined
+    ? cleanProject(state.lastUsedProject ?? CHATS_SCOPE)
+    : cleanProject(input.project);
+  const card: Card = {
+    id: ctx.id,
+    title,
+    prompt,
+    column: 'draft',
+    project,
+    model: null,
+    agent: null,
+    linkedSessionId: null,
+    linkedDirectory: null,
+    linkedAt: null,
+    reviewReason: null,
+    startAttempt: null,
+    createdAt: ctx.now,
+    updatedAt: ctx.now,
+    startedAt: null,
+    doneAt: null,
+    revision: 1,
+  };
+  state.cards.unshift(card);
+  state.lastUsedProject = { ...project };
+  return card;
+}
+
+export type CardPatch = {
+  title?: unknown;
+  prompt?: unknown;
+  project?: unknown;
+  model?: unknown;
+  agent?: unknown;
+};
+
+export function applyCardPatch(
+  state: KanbanState,
+  cardId: string,
+  patch: CardPatch,
+  expectedRevision: number,
+  now: number,
+): { card: Card; changed: boolean } {
+  const card = requireCard(state, cardId);
+  const keys = Object.keys(patch);
+  if (keys.length === 0) throw new KanbanError('VALIDATION', 'Nothing to update.', 400);
+  assertRevision(card, expectedRevision);
+  if (card.column === 'done') {
+    throw new KanbanError('CARD_LOCKED', 'Done cards are read-only. Delete the card if you no longer need it.', 409);
+  }
+
+  let changed = false;
+
+  if (hasOwn(patch, 'title')) {
+    const title = cleanTitle(patch.title);
+    if (!title && card.column !== 'draft') {
+      throw new KanbanError('VALIDATION', 'Title cannot be empty once a card leaves Draft.', 400);
+    }
+    if (title !== card.title) {
+      card.title = title;
+      changed = true;
+    }
+  }
+
+  if (hasOwn(patch, 'prompt')) {
+    if (card.column !== 'draft') {
+      throw new KanbanError('CARD_LOCKED', 'The prompt is locked. Move the card back to Draft to edit it.', 409);
+    }
+    const prompt = cleanPrompt(patch.prompt);
+    if (prompt !== card.prompt) {
+      card.prompt = prompt;
+      changed = true;
+    }
+  }
+
+  if (hasOwn(patch, 'project')) {
+    if (card.column !== 'draft' && card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The project is locked once work starts.', 409);
+    }
+    const project = cleanProject(patch.project);
+    if (project.id !== card.project.id || project.label !== card.project.label) {
+      card.project = project;
+      changed = true;
+    }
+    if (state.lastUsedProject?.id !== project.id || state.lastUsedProject?.label !== project.label) {
+      state.lastUsedProject = { ...project };
+      changed = true;
+    }
+  }
+
+  if (hasOwn(patch, 'model')) {
+    if (card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The model can only be changed in Ready.', 409);
+    }
+    const model = cleanModel(patch.model);
+    if (
+      (model?.providerID ?? null) !== (card.model?.providerID ?? null)
+      || (model?.modelID ?? null) !== (card.model?.modelID ?? null)
+    ) {
+      card.model = model;
+      changed = true;
+    }
+  }
+
+  if (hasOwn(patch, 'agent')) {
+    if (card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The agent can only be changed in Ready.', 409);
+    }
+    const agent = cleanAgent(patch.agent);
+    if (agent !== card.agent) {
+      card.agent = agent;
+      changed = true;
+    }
+  }
+
+  if (changed) touch(card, now);
+  return { card, changed };
+}
+
+export function patchFromBody(input: Dict): { patch: CardPatch; expectedRevision: number } {
+  assertAllowedKeys(input, ['expectedRevision', 'title', 'prompt', 'project', 'model', 'agent'], 'card update');
+  const expectedRevision = readExpectedRevision(input);
+  const patch: CardPatch = {};
+  for (const key of ['title', 'prompt', 'project', 'model', 'agent'] as const) {
+    if (hasOwn(input, key)) patch[key] = input[key];
+  }
+  if (Object.keys(patch).length === 0) throw new KanbanError('VALIDATION', 'Nothing to update.', 400);
+  return { patch, expectedRevision };
+}
+
+export function applyTransition(
+  state: KanbanState,
+  cardId: string,
+  to: unknown,
+  expectedRevision: number,
+  now: number,
+): { card: Card; changed: boolean } {
+  const card = requireCard(state, cardId);
+  if (to !== 'ready' && to !== 'draft' && to !== 'done') {
+    throw new KanbanError(
+      'INVALID_TRANSITION',
+      'That move is not available. Manual moves are Draft → Ready, Ready → Draft, and Review → Done.',
+      409,
+    );
+  }
+
+  if (to === 'ready') {
+    if (card.column !== 'draft') throw new KanbanError('INVALID_TRANSITION', 'Only Draft cards can move to Ready.', 409);
+    assertRevision(card, expectedRevision);
+    assertReadyRequirements(card);
+    card.column = 'ready';
+    card.reviewReason = null;
+    card.doneAt = null;
+    touch(card, now);
+    return { card, changed: true };
+  }
+
+  if (to === 'draft') {
+    if (card.column !== 'ready') throw new KanbanError('INVALID_TRANSITION', 'Only Ready cards can move back to Draft.', 409);
+    if (card.linkedSessionId || card.startAttempt) {
+      throw new KanbanError(
+        'CARD_LOCKED',
+        'This card has a linked session or start attempt, so it cannot move back to Draft.',
+        409,
+      );
+    }
+    assertRevision(card, expectedRevision);
+    card.column = 'draft';
+    card.reviewReason = null;
+    touch(card, now);
+    return { card, changed: true };
+  }
+
+  // Done is final and only reachable from Review.
+  if (card.column !== 'review') throw new KanbanError('INVALID_TRANSITION', 'Only Review cards can move to Done.', 409);
+  assertRevision(card, expectedRevision);
+  card.column = 'done';
+  card.reviewReason = null;
+  card.doneAt = now;
+  touch(card, now);
+  return { card, changed: true };
+}
+
+function snapshotStartPayload(card: Card, attemptId: string): StartPayload {
+  return {
+    cardId: card.id,
+    attemptId,
+    title: card.title,
+    prompt: card.prompt,
+    project: { ...card.project },
+    model: card.model ? { ...card.model } : null,
+    agent: card.agent,
+  };
+}
+
+export function hostStartInput(payload: StartPayload): HostStartInput {
+  const input: HostStartInput = {
+    projectId: payload.project.id,
+    title: payload.title,
+    prompt: payload.prompt,
+  };
+  if (payload.model) input.model = `${payload.model.providerID}/${payload.model.modelID}`;
+  if (payload.agent) input.agent = payload.agent;
+  return input;
+}
+
+export function beginStart(
+  state: KanbanState,
+  cardId: string,
+  expectedRevision: number,
+  now: number,
+  attemptId: string,
+): { card: Card; start: StartPayload } {
+  const card = requireCard(state, cardId);
+  if (card.startAttempt?.state === 'starting') {
+    throw new KanbanError('START_IN_FLIGHT', 'A start is already in progress for this card.', 409);
+  }
+  if (card.linkedSessionId) {
+    throw new KanbanError('ALREADY_STARTED', 'This card is already linked to a session.', 409);
+  }
+  if (card.column === 'in-progress' && card.startAttempt) {
+    throw new KanbanError('INVALID_TRANSITION', "This card's start failed. Use Retry start or Return to Ready.", 409);
+  }
+  if (card.column !== 'ready') {
+    throw new KanbanError('INVALID_TRANSITION', 'Only Ready cards can start work.', 409);
+  }
+  if (card.startAttempt) {
+    throw new KanbanError('START_IN_FLIGHT', 'A start is already in progress for this card.', 409);
+  }
+  assertRevision(card, expectedRevision);
+  assertReadyRequirements(card);
+
+  card.column = 'in-progress';
+  card.reviewReason = null;
+  card.doneAt = null;
+  card.startedAt = now;
+  card.startAttempt = { id: attemptId, state: 'starting', startedAt: now };
+  touch(card, now);
+  return { card, start: snapshotStartPayload(card, attemptId) };
+}
+
+export function beginRetryStart(
+  state: KanbanState,
+  cardId: string,
+  expectedRevision: number,
+  now: number,
+  attemptId: string,
+): { card: Card; start: StartPayload } {
+  const card = requireCard(state, cardId);
+  if (card.startAttempt?.state === 'starting') {
+    throw new KanbanError('START_IN_FLIGHT', 'A start is already in progress for this card.', 409);
+  }
+  if (card.linkedSessionId) {
+    throw new KanbanError('ALREADY_STARTED', 'This card is already linked to a session.', 409);
+  }
+  if (card.column !== 'in-progress' || !card.startAttempt) {
+    throw new KanbanError(
+      'INVALID_TRANSITION',
+      'Only an In Progress card with a failed or interrupted start can retry.',
+      409,
+    );
+  }
+  assertRevision(card, expectedRevision);
+  assertReadyRequirements(card);
+
+  card.startedAt = now;
+  card.startAttempt = { id: attemptId, state: 'starting', startedAt: now };
+  touch(card, now);
+  return { card, start: snapshotStartPayload(card, attemptId) };
+}
+
+export function finishStartSuccess(
+  state: KanbanState,
+  cardId: string,
+  attemptId: string,
+  session: { sessionId: string; directory: string | null },
+  now: number,
+): { changed: boolean; card: Card | null } {
+  const card = state.cards.find((entry) => entry.id === cardId) ?? null;
+  if (!card) return { changed: false, card: null };
+  if (card.startAttempt?.id !== attemptId || card.startAttempt.state !== 'starting') {
+    return { changed: false, card };
+  }
+  card.linkedSessionId = session.sessionId;
+  card.linkedDirectory = session.directory;
+  card.linkedAt = now;
+  card.startAttempt = null;
+  card.startedAt = card.startedAt ?? now;
+  touch(card, now);
+  return { changed: true, card };
+}
+
+export function finishStartFailure(
+  state: KanbanState,
+  cardId: string,
+  attemptId: string,
+  message: string,
+  now: number,
+): { changed: boolean; card: Card | null } {
+  const card = state.cards.find((entry) => entry.id === cardId) ?? null;
+  if (!card) return { changed: false, card: null };
+  if (card.startAttempt?.id !== attemptId || card.startAttempt.state !== 'starting') {
+    return { changed: false, card };
+  }
+  const error = (message.trim() || 'OpenChamber could not start the session.').slice(0, START_ERROR_MAX);
+  card.startAttempt = {
+    id: attemptId,
+    state: 'failed',
+    startedAt: card.startAttempt.startedAt,
+    endedAt: now,
+    error,
+  };
+  touch(card, now);
+  return { changed: true, card };
+}
+
+export function returnToReady(
+  state: KanbanState,
+  cardId: string,
+  expectedRevision: number,
+  now: number,
+): { card: Card; changed: boolean } {
+  const card = requireCard(state, cardId);
+  if (card.linkedSessionId) {
+    throw new KanbanError('ALREADY_STARTED', "This card already has a linked session, so it can't return to Ready.", 409);
+  }
+  if (card.startAttempt?.state === 'starting') {
+    throw new KanbanError('START_IN_FLIGHT', 'The start is still in progress.', 409);
+  }
+  if (card.column !== 'in-progress' || !card.startAttempt) {
+    throw new KanbanError(
+      'INVALID_TRANSITION',
+      card.column === 'ready'
+        ? 'This card is already Ready.'
+        : 'Only an In Progress card with a failed or interrupted start can return to Ready.',
+      409,
+    );
+  }
+  assertRevision(card, expectedRevision);
+  card.column = 'ready';
+  card.startAttempt = null;
+  card.startedAt = null;
+  card.reviewReason = null;
+  card.doneAt = null;
+  touch(card, now);
+  return { card, changed: true };
+}
+
+export function recoverInterruptedStarts(state: KanbanState, now: number): string[] {
+  const changedIds: string[] = [];
+  for (const card of state.cards) {
+    if (card.startAttempt?.state !== 'starting') continue;
+    card.startAttempt = {
+      id: card.startAttempt.id,
+      state: 'interrupted',
+      startedAt: card.startAttempt.startedAt,
+      endedAt: now,
+      error: INTERRUPTED_START_MESSAGE,
+    };
+    touch(card, now);
+    changedIds.push(card.id);
+  }
+  return changedIds;
+}
+
+export function deleteCard(
+  state: KanbanState,
+  cardId: string,
+  expectedRevision: number | undefined,
+): { card: Card; changed: boolean } {
+  const index = state.cards.findIndex((entry) => entry.id === cardId);
+  if (index < 0) throw new KanbanError('NOT_FOUND', 'That card no longer exists.', 404);
+  const card = state.cards[index]!;
+  if (expectedRevision !== undefined) assertRevision(card, expectedRevision);
+  state.cards.splice(index, 1);
+  return { card, changed: true };
+}
+
+export type SessionEventInput = {
+  type: string;
+  sessionId: string;
+};
+
+export function applySessionEvent(
+  state: KanbanState,
+  event: SessionEventInput,
+  now: number,
+): { changed: boolean; cardIds: string[] } {
+  const changedIds: string[] = [];
+  for (const card of state.cards) {
+    if (card.linkedSessionId !== event.sessionId) continue;
+    if (card.column !== 'in-progress' && card.column !== 'review') continue;
+
+    let nextColumn: Column | null = null;
+    let nextReason: ReviewReason | null = null;
+
+    switch (event.type) {
+      case 'question-asked':
+      case 'permission-asked':
+        nextColumn = 'review';
+        nextReason = 'needs-input';
+        break;
+      case 'turn-finished':
+        nextColumn = 'review';
+        nextReason = 'finished';
+        break;
+      case 'turn-failed':
+        nextColumn = 'review';
+        nextReason = 'failed';
+        break;
+      case 'turn-started':
+        if (card.column === 'review') {
+          nextColumn = 'in-progress';
+          nextReason = null;
+        }
+        break;
+      default:
+        break;
+    }
+
+    if (!nextColumn) continue;
+    if (card.column === nextColumn && card.reviewReason === nextReason) continue;
+
+    card.column = nextColumn;
+    card.reviewReason = nextReason;
+    touch(card, now);
+    changedIds.push(card.id);
+  }
+  return { changed: changedIds.length > 0, cardIds: changedIds };
+}
+
+export function computeDesiredMarkSessions(cards: readonly Card[]): string[] {
+  const sessions = new Set<string>();
+  for (const card of cards) {
+    if (card.column === 'review' && card.reviewReason === 'needs-input' && card.linkedSessionId) {
+      sessions.add(card.linkedSessionId);
+    }
+  }
+  return [...sessions];
+}
+
+export function reconcileTarget(
+  card: Card,
+  status: SessionStatus,
+): { column: Column; reviewReason: ReviewReason | null } | null {
+  if (!card.linkedSessionId) return null;
+  if (card.column !== 'in-progress' && card.column !== 'review') return null;
+
+  if (status === 'waiting') return { column: 'review', reviewReason: 'needs-input' };
+  if (status === 'busy') {
+    return card.column === 'review' ? { column: 'in-progress', reviewReason: null } : null;
+  }
+  // idle
+  if (card.column === 'in-progress') return { column: 'review', reviewReason: 'finished' };
+  if (card.reviewReason === 'needs-input') return { column: 'review', reviewReason: 'finished' };
+  return null;
+}
+
+export type ReconcileCheckResult = {
+  cardId: string;
+  sessionId: string;
+  status: SessionStatus;
+};
+
+export function applyReconcileResults(
+  state: KanbanState,
+  results: readonly ReconcileCheckResult[],
+  now: number,
+): { changed: boolean; cardIds: string[] } {
+  const changedIds: string[] = [];
+  for (const result of results) {
+    const card = state.cards.find((entry) => entry.id === result.cardId);
+    if (!card || card.linkedSessionId !== result.sessionId) continue;
+    const target = reconcileTarget(card, result.status);
+    if (!target) continue;
+    if (card.column === target.column && card.reviewReason === target.reviewReason) continue;
+    card.column = target.column;
+    card.reviewReason = target.reviewReason;
+    touch(card, now);
+    changedIds.push(card.id);
+  }
+  return { changed: changedIds.length > 0, cardIds: changedIds };
+}
+
+// ---------------------------------------------------------------------------
+// Stored state validation
+// ---------------------------------------------------------------------------
+
+function fail(message: string): never {
+  throw new StateFileError(message);
+}
+
+function storedText(value: unknown, name: string, max: number, allowEmpty = false): string {
+  if (typeof value !== 'string') fail(`${name} must be text.`);
+  if (value.length > max) fail(`${name} is longer than ${max} characters.`);
+  if (!allowEmpty && !value.trim()) fail(`${name} cannot be empty.`);
+  return value;
+}
+
+function storedTimestamp(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) fail(`${name} must be a timestamp.`);
+  return value;
+}
+
+function storedNullableTimestamp(value: unknown, name: string): number | null {
+  if (value === null || value === undefined) return null;
+  return storedTimestamp(value, name);
+}
+
+function storedProject(value: unknown, name: string): ProjectScope {
+  if (!isRecord(value)) fail(`${name} must be a project scope.`);
+  try {
+    return cleanProject(value);
+  } catch (error) {
+    fail(`${name}: ${error instanceof Error ? error.message : 'invalid project scope.'}`);
+  }
+}
+
+function storedModel(value: unknown, name: string): ModelRef | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) fail(`${name} must be a provider and model ID.`);
+  const providerID = value.providerID;
+  const modelID = value.modelID;
+  if (typeof providerID !== 'string' || !providerID.trim() || providerID.length > MODEL_PROVIDER_MAX) {
+    fail(`${name}.providerID is invalid.`);
+  }
+  if (typeof modelID !== 'string' || !modelID.trim() || modelID.length > MODEL_ID_MAX) {
+    fail(`${name}.modelID is invalid.`);
+  }
+  return { providerID: providerID.trim(), modelID: modelID.trim() };
+}
+
+function storedAgent(value: unknown, name: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') fail(`${name} must be text or null.`);
+  const agent = value.trim();
+  if (agent.length > AGENT_MAX) fail(`${name} is longer than ${AGENT_MAX} characters.`);
+  return agent.length > 0 ? agent : null;
+}
+
+function storedStartAttempt(value: unknown, name: string): StartAttempt | null {
+  if (value === null || value === undefined) return null;
+  if (!isRecord(value)) fail(`${name} must be an object or null.`);
+  const id = value.id;
+  if (typeof id !== 'string' || !id.trim() || id.length > 256) fail(`${name}.id is invalid.`);
+  const state = value.state;
+  if (state !== 'starting' && state !== 'failed' && state !== 'interrupted') {
+    fail(`${name}.state is invalid.`);
+  }
+  const startedAt = storedTimestamp(value.startedAt, `${name}.startedAt`);
+  if (state === 'starting') {
+    if (value.error !== undefined || value.endedAt !== undefined) {
+      fail(`${name} is starting but already has a result.`);
+    }
+    return { id, state, startedAt };
+  }
+  const endedAt = storedTimestamp(value.endedAt, `${name}.endedAt`);
+  const error = value.error;
+  if (typeof error !== 'string' || !error.trim() || error.length > START_ERROR_MAX) {
+    fail(`${name}.error must be a short message.`);
+  }
+  return { id, state, startedAt, endedAt, error };
+}
+
+function storedCard(value: unknown, index: number): Card {
+  const where = `cards[${index}]`;
+  if (!isRecord(value)) fail(`${where} must be an object.`);
+  const id = value.id;
+  if (typeof id !== 'string' || !id.trim() || id.length > 256) fail(`${where}.id is invalid.`);
+  const column = value.column;
+  if (typeof column !== 'string' || !(COLUMNS as readonly string[]).includes(column)) {
+    fail(`${where}.column is invalid.`);
+  }
+  const cardColumn = column as Column;
+
+  const rawTitle = value.title;
+  if (typeof rawTitle !== 'string') fail(`${where}.title must be text.`);
+  if (rawTitle.length > TITLE_MAX) fail(`${where}.title is too long.`);
+  const title = rawTitle.trim();
+  if (cardColumn !== 'draft' && !title) fail(`${where}.title cannot be empty outside Draft.`);
+
+  const rawPrompt = value.prompt;
+  if (typeof rawPrompt !== 'string') fail(`${where}.prompt must be text.`);
+  if (rawPrompt.length > PROMPT_MAX) fail(`${where}.prompt is too long.`);
+  if (cardColumn !== 'draft' && !rawPrompt.trim()) fail(`${where}.prompt cannot be empty outside Draft.`);
+
+  const project = storedProject(value.project, `${where}.project`);
+  const model = storedModel(value.model, `${where}.model`);
+  const agent = storedAgent(value.agent, `${where}.agent`);
+
+  const linkedSessionId = value.linkedSessionId ?? null;
+  if (linkedSessionId !== null) {
+    if (typeof linkedSessionId !== 'string' || !linkedSessionId.trim() || linkedSessionId.length > SESSION_ID_MAX) {
+      fail(`${where}.linkedSessionId is invalid.`);
+    }
+  }
+  const linkedDirectory = value.linkedDirectory ?? null;
+  if (linkedDirectory !== null) {
+    if (typeof linkedDirectory !== 'string' || linkedDirectory.length > DIRECTORY_MAX) {
+      fail(`${where}.linkedDirectory is invalid.`);
+    }
+  }
+  const linkedAt = storedNullableTimestamp(value.linkedAt, `${where}.linkedAt`);
+
+  const reviewReason = value.reviewReason ?? null;
+  if (reviewReason !== null && !(REVIEW_REASONS as readonly unknown[]).includes(reviewReason)) {
+    fail(`${where}.reviewReason is invalid.`);
+  }
+  const startAttempt = storedStartAttempt(value.startAttempt, `${where}.startAttempt`);
+  const createdAt = storedTimestamp(value.createdAt, `${where}.createdAt`);
+  const updatedAt = storedTimestamp(value.updatedAt, `${where}.updatedAt`);
+  const startedAt = storedNullableTimestamp(value.startedAt, `${where}.startedAt`);
+  const doneAt = storedNullableTimestamp(value.doneAt, `${where}.doneAt`);
+  const revision = value.revision;
+  if (typeof revision !== 'number' || !Number.isInteger(revision) || revision < 1) {
+    fail(`${where}.revision must be a positive integer.`);
+  }
+
+  // Column invariants. A state file that breaks them is treated as unreadable
+  // rather than silently "repaired", so writes cannot mask corruption.
+  if (cardColumn === 'draft' || cardColumn === 'ready') {
+    if (linkedSessionId !== null || linkedDirectory !== null || linkedAt !== null) {
+      fail(`${where} is ${cardColumn} but has a linked session.`);
+    }
+    if (reviewReason !== null || startAttempt !== null || startedAt !== null || doneAt !== null) {
+      fail(`${where} has fields that do not belong in ${cardColumn}.`);
+    }
+  } else if (cardColumn === 'in-progress') {
+    if (reviewReason !== null || doneAt !== null || startedAt === null) {
+      fail(`${where} is in-progress but is missing its start details.`);
+    }
+    const linked = linkedSessionId !== null;
+    const attempting = startAttempt !== null;
+    if (linked === attempting) {
+      fail(`${where} must have exactly one linked session or start attempt.`);
+    }
+    if (linked) {
+      if (linkedAt === null) fail(`${where} is linked but has no linkedAt timestamp.`);
+    } else if (linkedDirectory !== null || linkedAt !== null) {
+      fail(`${where} has a start attempt but also linked session fields.`);
+    }
+  } else if (cardColumn === 'review') {
+    if (linkedSessionId === null || linkedAt === null || reviewReason === null || startAttempt !== null || doneAt !== null || startedAt === null) {
+      fail(`${where} is in Review but its review fields are incomplete.`);
+    }
+  } else if (cardColumn === 'done') {
+    if (linkedSessionId === null || linkedAt === null || startedAt === null || doneAt === null) {
+      fail(`${where} is Done but its completion fields are incomplete.`);
+    }
+    if (reviewReason !== null || startAttempt !== null) {
+      fail(`${where} is Done but still has active review or start fields.`);
+    }
+  }
+
+  return {
+    id,
+    title,
+    prompt: rawPrompt,
+    column: cardColumn,
+    project,
+    model,
+    agent,
+    linkedSessionId,
+    linkedDirectory,
+    linkedAt,
+    reviewReason: reviewReason as ReviewReason | null,
+    startAttempt,
+    createdAt,
+    updatedAt,
+    startedAt,
+    doneAt,
+    revision,
+  };
+}
+
+export function parseStoredState(value: unknown): KanbanState {
+  if (!isRecord(value)) fail('The state file does not contain a JSON object.');
+  if (value.schemaVersion !== SCHEMA_VERSION) {
+    fail(`Unsupported state file version: ${String(value.schemaVersion)}. This extension understands version ${SCHEMA_VERSION}.`);
+  }
+  const lastUsedProject = value.lastUsedProject === null || value.lastUsedProject === undefined
+    ? null
+    : storedProject(value.lastUsedProject, 'lastUsedProject');
+  if (!Array.isArray(value.cards)) fail('cards must be an array.');
+  const cards: Card[] = [];
+  const ids = new Set<string>();
+  for (let index = 0; index < value.cards.length; index += 1) {
+    const card = storedCard(value.cards[index], index);
+    if (ids.has(card.id)) fail(`Duplicate card id: ${card.id}.`);
+    ids.add(card.id);
+    cards.push(card);
+  }
+  return { schemaVersion: SCHEMA_VERSION, lastUsedProject, cards };
+}

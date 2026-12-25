@@ -1,0 +1,140 @@
+# Kanban Board — OpenChamber extension
+
+A lightweight rail-panel extension that turns prompt ideas into real OpenChamber sessions and tracks them on one five-column board across all projects.
+
+**Columns:** Draft → Ready → In Progress → Review → Done
+
+Every card carries its own project chip (**Chats** or any added project). There is no board-level project selector; changing a chip never moves an existing session.
+
+## Install
+
+OpenChamber 2.12.0 or newer is required.
+
+Install from GitHub:
+
+```
+openchamber://extensions/install?url=https%3A%2F%2Fgithub.com%2Farshadhuh%2Fopenchamber-kanban-board
+```
+
+On the development machine you can install straight from this folder:
+
+```
+openchamber://extensions/install?path=C:/Users/Admin/Desktop/Projects/kanban-board
+```
+
+Or open **Settings → Extensions → Add** and choose the GitHub URL or the folder `C:\Users\Admin\Desktop\Projects\kanban-board`. Folder installs run from this folder: edit `src/`, run `bun run build`, then reload the extension. Installs from GitHub copy the built package (`panel/` and `service/` bundles included); update by bumping `version` in `package.json`.
+
+### Approval items
+
+The install dialog asks for these, and nothing else:
+
+- **Sessions** — read the project list and open linked sessions.
+- **Local service** — a local Node process on loopback that keeps running while OpenChamber runs.
+- **Session control** — start a session and read its status. No answers, no replies, no transcript.
+- **Session events** — `turn-started`, `turn-finished`, `turn-failed`, `permission-asked`, `question-asked` (identifiers only; `content` is not requested).
+- **Sidebar marks** — a warning mark on sessions that need input.
+
+There is no files, network, notifications, transcript or answer-answering permission. OpenChamber's own notification settings still cover "asks a question" and "needs permission".
+
+## Using the board
+
+- **New card** creates a Draft. A card can stay incomplete in Draft; **Move to Ready** requires a title, a non-empty prompt, and an available project chip. The prompt locks when the card enters Ready.
+- **Project chip:** click it in Draft or Ready to pick Chats or an added project. New cards pre-fill the last project picked on a card; if that project is no longer available the board falls back to the currently open project, then Chats. Once work starts, the chip locks.
+- **Model and agent:** new cards show **Model: OpenChamber default** and **Agent: OpenChamber default**. In Ready, **Edit** opens the controls: **Choose model** opens OpenChamber's own picker, **Use default** clears the override, and the agent field takes a free-text name (blank means default, max 80 characters). Unset values are omitted when starting so OpenChamber applies its own defaults. Both freeze when work starts.
+- **Start work** moves a Ready card to In Progress and shows **Starting** while OpenChamber creates the session. The card's title stays editable until Done; everything else is frozen.
+- **Start failed:** the card stays In Progress with a **Start failed** badge and the error. **Retry start** warns first, because OpenChamber may already have created a session for the failed attempt that the card never learned about. **Return to Ready** clears the failure and re-enables project, model, and agent edits; the prompt stays locked until the card moves back to Draft. Nothing retries automatically.
+- **Start interrupted:** if the service restarts while an attempt is unfinished, the card shows **Start interrupted** and waits for you. It is never resumed or retried automatically.
+- **Automatic Review moves:**
+  - `question-asked` / `permission-asked` → **Review · Needs input** (and a warning sidebar mark **Needs input** on the linked session).
+  - `turn-finished` → **Review · Finished**.
+  - `turn-failed` → **Review · Failed**.
+  - `turn-started` on a Review card → back to **In Progress** (answering a question, sending another prompt, retrying, and automatic continuations all count as a new turn).
+  - While a card is in Review, events may update its reason, but only a new turn changes its column. Moving a card to Review never stops, pauses, or archives its session.
+- **Review → Done** is manual and final. Done cards are read-only except **Delete** (and **Open session**). Events and reconciliation never change Done cards.
+- **Delete** asks for confirmation and never deletes the session. Deleting a card that is in Review · Needs input clears its sidebar mark.
+- **Open session** is shown on every linked card.
+- **Sidebar marks** are rebuilt from saved state when the service starts and whenever the board opens / reconciles. One mark remains for a session while any linked card in Review · Needs input points to it.
+- **Reconciliation** runs once when the service starts and once whenever the board opens (no timers or polling). It checks linked In Progress / Review cards with `sessions.status`: `waiting` → Review · Needs input; `busy` makes a Review card In Progress; `idle` moves In Progress to Review · Finished and turns Review · Needs input into Finished. Failed status checks leave cards unchanged and show a notice with **Check again**.
+
+## Decisions and limits
+
+- There is no extension-managed default model or agent and no "Save as default" control.
+- There is no API that lists agents, so the agent override is free text. An unknown agent makes start fail cleanly on the card.
+- The actual names of OpenChamber's default model/agent cannot be read; the UI labels them "OpenChamber default".
+- OpenChamber's model picker follows the currently open project, not necessarily the card's chip. A model unavailable in the card's target project fails at start, and the card can return to Ready.
+- `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
+- Session events are at-most-once and are not replayed after downtime. Reconciliation restores current busy/idle/waiting state, but a failure that happened while OpenChamber was down can appear as Finished.
+- A failed start can leave an unsent session if OpenChamber created it but failed before returning its ID. Retry start warns before trying again; the extension never retries by itself.
+- Sidebar marks live only while the service process runs. The manifest uses `keepRunning`, and marks are re-asserted on start and on reconciliation.
+- One small versioned JSON file, `state.json`, lives in `OPENCHAMBER_SERVICE_DATA_DIR`. Writes are atomic (temp file + rename) and serialized. If the file cannot be read or validated, the service refuses writes and shows the error rather than overwriting it.
+- No timers, polling loops, schedules, database, or runtime dependencies beyond the bundled SDK helpers.
+- Out of scope for v1: drag reordering, search/filter, automatic retry, retry-turn button, per-project defaults, archive/bulk clear, custom notifications, and a phone-specific layout (`panel.mobile` is not set).
+
+## What is stored
+
+Global state (schema version 1):
+
+- `schemaVersion`: `1`
+- `lastUsedProject`: `{ id, label } | null`
+- `cards`: newest first
+
+Per card:
+
+- `id`, `title`, `prompt`, `column` (`draft` | `ready` | `in-progress` | `review` | `done`)
+- `project`: `{ id, label }` (cached label; Chats id is `openchamber:chats`)
+- `model`: `{ providerID, modelID } | null`
+- `agent`: `string | null`
+- `linkedSessionId`, `linkedDirectory`, `linkedAt`
+- `reviewReason`: `'needs-input' | 'finished' | 'failed' | null`
+- `startAttempt`: `{ id, state: 'starting' | 'failed' | 'interrupted', startedAt, endedAt?, error? } | null`
+- `createdAt`, `updatedAt`, `startedAt`, `doneAt`, `revision`
+
+## Service API
+
+The service listens on `127.0.0.1:$OPENCHAMBER_SERVICE_PORT` and requires `Authorization: Bearer $OPENCHAMBER_SERVICE_TOKEN` on every request, including `/health`. The panel reaches it only through `host.serviceRequest`.
+
+| Method & path | Body | Result |
+| --- | --- | --- |
+| `GET /health` | — | `200 { ok: true, storage: 'ok' \| 'error' }` |
+| `GET /state` | — | `200 { ok: true, state, storageError }` |
+| `POST /cards` | `{ title?, prompt?, project? }` | `201 { ok: true, card }` |
+| `PATCH /cards/:id` | `{ expectedRevision, title?, prompt?, project?, model?, agent? }` | `200 { ok: true, card }` |
+| `POST /cards/:id/transition` | `{ expectedRevision, to: 'ready' \| 'draft' \| 'done' }` | `200 { ok: true, card }` |
+| `POST /cards/:id/start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` — the host call runs after the reply |
+| `POST /cards/:id/retry-start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` |
+| `POST /cards/:id/return-to-ready` | `{ expectedRevision }` | `200 { ok: true, card }` |
+| `DELETE /cards/:id` | optional `{ expectedRevision }` | `200 { ok: true, deletedId }` |
+| `POST /reconcile` | — | `200 { ok: true, checked, changed, changedIds, errors, notice }` |
+| `POST /session-events` | OpenChamber session event wire body | `200 { ok: true }` or `200 { ok: false, error }`; malformed body `400` |
+
+Errors use `{ ok: false, code, error }` with `400` validation, `404` missing card, `409` conflicts/locks (`REVISION_CONFLICT`, `CARD_LOCKED`, `INVALID_TRANSITION`, `START_IN_FLIGHT`, `ALREADY_STARTED`, `STATE_UNREADABLE`), `413` oversized body, `500` storage write failure / internal error.
+
+The service also calls OpenChamber through `createServiceHost({ env })`:
+
+- `sessions.start({ projectId, title, prompt, model?, agent? })` — a background call while the card is Starting. `model` is `providerID/modelID` only when overridden; `agent` only when set. `projectId` is `openchamber:chats` for Chats.
+- `sessions.status(sessionId)` — reconciliation only.
+- `setMark({ sessionId }, { icon: 'question-line', tone: 'warning', text: 'Needs input' } | null)`.
+- `emit('state-changed', { at })` — open panels reload `/state`.
+
+## Development
+
+```bash
+bun install
+bun run typecheck     # tsc --noEmit
+bun test              # pure transition / event / validation rules
+bun run build         # bundles panel/main.js and service/main.js with openchamber-guest-bundle
+bun run check         # openchamber-guest-check
+bun run smoke         # built service on loopback with a mock OpenChamber host
+bun run verify        # all of the above in order
+```
+
+Source layout:
+
+- `src/shared/domain.ts` — pure state machine, locking rules, event mapping, reconciliation mapping, stored-state validation.
+- `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile), `http.ts` (loopback routes), `main.ts` (env + host client).
+- `src/panel/` — `main.ts` (panel UI), `dom.ts` (DOM/menu helpers), `../panel/styles.css`, `../panel/index.html`.
+- `panel/` and `service/` hold the committed built bundles OpenChamber installs.
+- `test/domain.test.ts` — unit tests.
+- `scripts/smoke.ts` — end-to-end service smoke test (every route, failure, duplicate start, unlock restriction, restart persistence, mark restore, unreadable state guard).
+
+`.scratch/ui-harness/` is a local browser preview harness (ignored by Git) used to verify the panel against the built service; it is not part of the extension package.

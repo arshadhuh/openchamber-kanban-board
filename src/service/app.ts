@@ -1,0 +1,478 @@
+import { randomUUID } from 'node:crypto';
+
+import type { GuestTone, ServiceHost, ServiceMark } from '@openchamber/sdk';
+
+import {
+  KanbanError,
+  applyCardPatch,
+  applyReconcileResults,
+  applySessionEvent,
+  applyTransition,
+  beginRetryStart,
+  beginStart,
+  computeDesiredMarkSessions,
+  createCard,
+  deleteCard,
+  finishStartFailure,
+  finishStartSuccess,
+  hostStartInput,
+  isRecord,
+  patchFromBody,
+  readExpectedRevision,
+  returnToReady,
+  type Card,
+  type KanbanState,
+  type SessionStatus,
+  type StartPayload,
+} from '../shared/domain.ts';
+import { StateStore, type Mutation } from './store.ts';
+
+export const STATE_CHANGED_TOPIC = 'state-changed';
+
+export const NEEDS_INPUT_MARK: ServiceMark = {
+  icon: 'question-line',
+  tone: 'warning' satisfies GuestTone,
+  text: 'Needs input',
+};
+
+export type KanbanHost = {
+  sessions: {
+    start: ServiceHost['sessions']['start'];
+    status: ServiceHost['sessions']['status'];
+  };
+  setMark: ServiceHost['setMark'];
+  emit: ServiceHost['emit'];
+};
+
+export type ReconcileError = {
+  cardId: string;
+  title: string;
+  sessionId: string;
+  error: string;
+};
+
+export type ReconcileReport = {
+  ok: true;
+  checked: number;
+  changed: number;
+  changedIds: string[];
+  errors: ReconcileError[];
+  notice: string | null;
+};
+
+export type StartOutcome = {
+  card: Card;
+  attemptId: string;
+  launch: () => void;
+};
+
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  return 'OpenChamber could not start the session.';
+}
+
+function logError(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  return String(error);
+}
+
+function requireRecord(input: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(input)) throw new KanbanError('VALIDATION', `${label} must be a JSON object.`, 400);
+  return input;
+}
+
+function assertKeys(input: Record<string, unknown>, allowed: readonly string[], label: string): void {
+  for (const key of Object.keys(input)) {
+    if (!allowed.includes(key)) throw new KanbanError('VALIDATION', `Unknown field "${key}" on ${label}.`, 400);
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      if (index >= items.length) return;
+      results[index] = await worker(items[index]!, index);
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
+export type KanbanServiceOptions = {
+  store: StateStore;
+  host: KanbanHost;
+  now?: () => number;
+  newId?: () => string;
+  log?: (message: string) => void;
+};
+
+export class KanbanService {
+  readonly store: StateStore;
+  private readonly host: KanbanHost;
+  private readonly now: () => number;
+  private readonly newId: () => string;
+  private readonly log: (message: string) => void;
+
+  private readonly markedSessions = new Set<string>();
+  private readonly effects = new Set<Promise<void>>();
+  private effectChain: Promise<void> = Promise.resolve();
+  private reconcileChain: Promise<unknown> = Promise.resolve();
+  private readonly background = new Set<Promise<void>>();
+
+  constructor(options: KanbanServiceOptions) {
+    this.store = options.store;
+    this.host = options.host;
+    this.now = options.now ?? Date.now;
+    this.newId = options.newId ?? randomUUID;
+    this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
+  }
+
+  async init(): Promise<{ interruptedIds: string[] }> {
+    const loaded = await this.store.load(this.now());
+    if (loaded.interruptedIds.length > 0) {
+      this.log(`Marked ${loaded.interruptedIds.length} unfinished start attempt(s) as interrupted. They wait for the user.`);
+    }
+    if (loaded.storageError) {
+      this.log(loaded.storageError);
+    }
+    return { interruptedIds: loaded.interruptedIds };
+  }
+
+  /** Called once the loopback listener is up. Restores marks and reconciles once. */
+  afterListen(): void {
+    this.schedulePublish(true);
+    void this.reconcile().catch((error) => {
+      this.log(`Startup reconciliation failed: ${logError(error)}`);
+    });
+  }
+
+  getState(): { state: KanbanState; storageError: string | null } {
+    return { state: this.store.getState(), storageError: this.store.storageError };
+  }
+
+  private newAttemptId(): string {
+    return `att_${this.newId()}`;
+  }
+
+  private async mutate<T>(fn: Mutation<T>): Promise<T> {
+    const outcome = await this.store.mutate(fn);
+    if (outcome.changed) this.schedulePublish();
+    return outcome.value;
+  }
+
+  async createCard(input: unknown): Promise<{ card: Card }> {
+    const card = await this.mutate((draft) => {
+      const created = createCard(draft, input, { now: this.now(), id: `card_${this.newId()}` });
+      return { changed: true, value: structuredClone(created) };
+    });
+    return { card };
+  }
+
+  async patchCard(cardId: string, input: unknown): Promise<{ card: Card }> {
+    const body = requireRecord(input, 'card update');
+    const { patch, expectedRevision } = patchFromBody(body);
+    const card = await this.mutate((draft) => {
+      const result = applyCardPatch(draft, cardId, patch, expectedRevision, this.now());
+      return { changed: result.changed, value: structuredClone(result.card) };
+    });
+    return { card };
+  }
+
+  async transition(cardId: string, input: unknown): Promise<{ card: Card }> {
+    const body = requireRecord(input, 'transition request');
+    assertKeys(body, ['to', 'expectedRevision'], 'transition request');
+    const expectedRevision = readExpectedRevision(body);
+    const card = await this.mutate((draft) => {
+      const result = applyTransition(draft, cardId, body.to, expectedRevision, this.now());
+      return { changed: result.changed, value: structuredClone(result.card) };
+    });
+    return { card };
+  }
+
+  async startCard(cardId: string, input: unknown): Promise<StartOutcome> {
+    const body = requireRecord(input, 'start request');
+    assertKeys(body, ['expectedRevision'], 'start request');
+    const expectedRevision = readExpectedRevision(body);
+    const outcome = await this.mutate((draft) => {
+      const result = beginStart(draft, cardId, expectedRevision, this.now(), this.newAttemptId());
+      return {
+        changed: true,
+        value: { card: structuredClone(result.card), start: result.start },
+      };
+    });
+    return {
+      card: outcome.card,
+      attemptId: outcome.start.attemptId,
+      launch: () => this.launchStart(outcome.start),
+    };
+  }
+
+  async retryStart(cardId: string, input: unknown): Promise<StartOutcome> {
+    const body = requireRecord(input, 'retry request');
+    assertKeys(body, ['expectedRevision'], 'retry request');
+    const expectedRevision = readExpectedRevision(body);
+    const outcome = await this.mutate((draft) => {
+      const result = beginRetryStart(draft, cardId, expectedRevision, this.now(), this.newAttemptId());
+      return {
+        changed: true,
+        value: { card: structuredClone(result.card), start: result.start },
+      };
+    });
+    return {
+      card: outcome.card,
+      attemptId: outcome.start.attemptId,
+      launch: () => this.launchStart(outcome.start),
+    };
+  }
+
+  async returnToReady(cardId: string, input: unknown): Promise<{ card: Card }> {
+    const body = requireRecord(input, 'return request');
+    assertKeys(body, ['expectedRevision'], 'return request');
+    const expectedRevision = readExpectedRevision(body);
+    const card = await this.mutate((draft) => {
+      const result = returnToReady(draft, cardId, expectedRevision, this.now());
+      return { changed: result.changed, value: structuredClone(result.card) };
+    });
+    return { card };
+  }
+
+  async deleteCard(cardId: string, input: unknown): Promise<{ deletedId: string }> {
+    const body = input === undefined || input === null ? {} : requireRecord(input, 'delete request');
+    assertKeys(body, ['expectedRevision'], 'delete request');
+    let expectedRevision: number | undefined;
+    if (Object.prototype.hasOwnProperty.call(body, 'expectedRevision')) {
+      expectedRevision = readExpectedRevision(body);
+    }
+    await this.mutate((draft) => {
+      const result = deleteCard(draft, cardId, expectedRevision);
+      return { changed: result.changed, value: result.card.id };
+    });
+    return { deletedId: cardId };
+  }
+
+  private launchStart(start: StartPayload): void {
+    let task: Promise<void>;
+    task = this.runStart(start)
+      .catch((error) => {
+        this.log(`Start task failed for ${start.cardId}: ${logError(error)}`);
+      })
+      .finally(() => {
+        this.background.delete(task);
+      });
+    this.background.add(task);
+  }
+
+  private async runStart(start: StartPayload): Promise<void> {
+    let started: { sessionId: string; directory: string | null };
+    try {
+      const result = await this.host.sessions.start(hostStartInput(start));
+      const sessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
+      if (!sessionId) throw new Error('OpenChamber returned no session ID.');
+      const directory = typeof result.directory === 'string' && result.directory.length > 0 ? result.directory : null;
+      started = { sessionId, directory };
+    } catch (error) {
+      const message = describeError(error);
+      try {
+        await this.mutate((draft) => {
+          const result = finishStartFailure(draft, start.cardId, start.attemptId, message, this.now());
+          return { changed: result.changed, value: result.changed };
+        });
+      } catch (storeError) {
+        this.log(`Could not record the failed start for ${start.cardId}: ${logError(storeError)}`);
+      }
+      return;
+    }
+
+    try {
+      await this.mutate((draft) => {
+        const result = finishStartSuccess(draft, start.cardId, start.attemptId, started, this.now());
+        if (!result.changed) {
+          this.log(`Session ${started.sessionId} started for ${start.cardId}, but the card or attempt no longer exists; the card was not linked.`);
+        }
+        return { changed: result.changed, value: result.changed };
+      });
+    } catch (error) {
+      this.log(`Session ${started.sessionId} started for ${start.cardId}, but linking it failed: ${logError(error)}`);
+    }
+  }
+
+  async handleSessionEvent(event: { type: string; sessionId: string }): Promise<{ changed: boolean; cardIds: string[] }> {
+    const result = await this.store.mutate((draft) => {
+      const applied = applySessionEvent(draft, event, this.now());
+      return { changed: applied.changed, value: applied.cardIds };
+    });
+    if (result.changed) this.schedulePublish();
+    return { changed: result.changed, cardIds: result.value };
+  }
+
+  reconcile(): Promise<ReconcileReport> {
+    const run = this.reconcileChain.then(
+      () => this.reconcileNow(),
+      () => this.reconcileNow(),
+    );
+    this.reconcileChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async reconcileNow(): Promise<ReconcileReport> {
+    if (this.store.storageError) {
+      throw new KanbanError('STATE_UNREADABLE', this.store.storageError, 409);
+    }
+
+    const snapshot = this.store.getState();
+    const candidates = snapshot.cards
+      .filter((card) => card.linkedSessionId !== null && (card.column === 'in-progress' || card.column === 'review'))
+      .map((card) => ({ cardId: card.id, title: card.title, sessionId: card.linkedSessionId as string }));
+
+    const checks = await mapWithConcurrency(candidates, 6, async (candidate): Promise<CheckOutcome> => {
+      try {
+        const result = await this.host.sessions.status(candidate.sessionId);
+        const status = result?.status;
+        if (status !== 'idle' && status !== 'busy' && status !== 'waiting') {
+          throw new Error(`OpenChamber returned an unknown session status: ${String(status)}`);
+        }
+        return { ...candidate, status };
+      } catch (error) {
+        return { ...candidate, error: describeError(error) };
+      }
+    });
+
+    const successful = checks.filter((check): check is CheckSuccess => check.status !== undefined);
+    let changedIds: string[] = [];
+    if (successful.length > 0) {
+      const outcome = await this.store.mutate((draft) => {
+        const applied = applyReconcileResults(
+          draft,
+          successful.map((check) => ({ cardId: check.cardId, sessionId: check.sessionId, status: check.status })),
+          this.now(),
+        );
+        return { changed: applied.changed, value: applied.cardIds };
+      });
+      changedIds = outcome.value;
+    }
+
+    const current = this.store.getState();
+    const errors: ReconcileError[] = checks
+      .filter((check): check is CheckFailure => check.error !== undefined)
+      .filter((check) => {
+        const card = current.cards.find((entry) => entry.id === check.cardId);
+        return Boolean(card && card.linkedSessionId === check.sessionId && (card.column === 'in-progress' || card.column === 'review'));
+      })
+      .map((check) => ({
+        cardId: check.cardId,
+        title: check.title,
+        sessionId: check.sessionId,
+        error: check.error,
+      }));
+
+    const notice = errors.length === 0
+      ? null
+      : errors.length === 1
+        ? "Couldn't check 1 linked session. That card was left unchanged."
+        : `Couldn't check ${errors.length} linked sessions. Those cards were left unchanged.`;
+
+    // Rebuild marks from saved cards and tell open panels to reload. Setting a
+    // mark to the same value is free for the host, so reconciliation always
+    // re-asserts desired marks (and retries any that failed earlier).
+    this.schedulePublish(true);
+
+    return {
+      ok: true,
+      checked: candidates.length,
+      changed: changedIds.length,
+      changedIds,
+      errors,
+      notice,
+    };
+  }
+
+  private enqueueEffect(task: () => Promise<void>): void {
+    const run = this.effectChain.then(task, task);
+    this.effectChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    let tracked: Promise<void>;
+    tracked = run
+      .catch((error) => {
+        this.log(`Background task failed: ${logError(error)}`);
+      })
+      .then(() => {
+        this.effects.delete(tracked);
+      });
+    this.effects.add(tracked);
+  }
+
+  private schedulePublish(rebuildMarks = false): void {
+    this.enqueueEffect(async () => {
+      await this.syncMarksNow(rebuildMarks);
+      try {
+        await this.host.emit(STATE_CHANGED_TOPIC, { at: this.now() });
+      } catch (error) {
+        this.log(`Could not notify open panels: ${describeError(error)}`);
+      }
+    });
+  }
+
+  private async syncMarksNow(rebuildMarks = false): Promise<void> {
+    const desired = new Set(computeDesiredMarkSessions(this.store.getState().cards));
+    const sessions = new Set<string>([...desired, ...this.markedSessions]);
+    for (const sessionId of sessions) {
+      if (desired.has(sessionId)) {
+        if (!rebuildMarks && this.markedSessions.has(sessionId)) continue;
+        try {
+          await this.host.setMark({ sessionId }, NEEDS_INPUT_MARK);
+          this.markedSessions.add(sessionId);
+        } catch (error) {
+          this.log(`Could not set the sidebar mark for ${sessionId}: ${describeError(error)}`);
+        }
+      } else {
+        try {
+          await this.host.setMark({ sessionId }, null);
+          this.markedSessions.delete(sessionId);
+        } catch (error) {
+          this.log(`Could not clear the sidebar mark for ${sessionId}: ${describeError(error)}`);
+        }
+      }
+    }
+  }
+
+  /** Test helper: wait for queued mark and state-changed work to settle. */
+  async flushEffects(): Promise<void> {
+    for (let i = 0; i < 20; i += 1) {
+      const pending = [...this.effects];
+      if (pending.length === 0) break;
+      await Promise.all(pending);
+    }
+    await this.reconcileChain.catch(() => undefined);
+  }
+
+  /** Test helper: wait for background start tasks that are still running. */
+  async flushStarts(): Promise<void> {
+    while (this.background.size > 0) {
+      await Promise.all([...this.background]);
+    }
+  }
+}
+
+type CheckBase = {
+  cardId: string;
+  title: string;
+  sessionId: string;
+};
+
+type CheckSuccess = CheckBase & { status: SessionStatus; error?: undefined };
+type CheckFailure = CheckBase & { status?: undefined; error: string };
+type CheckOutcome = CheckSuccess | CheckFailure;
