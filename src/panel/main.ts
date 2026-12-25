@@ -1147,7 +1147,7 @@ type EditorState = {
 
 type EditorView = {
   overlay: HTMLDivElement;
-  dialog: HTMLFormElement;
+  dialog: HTMLDivElement;
   titleInput: HTMLInputElement;
   promptInput: HTMLTextAreaElement;
   projectSelect: HTMLSelectElement;
@@ -1311,6 +1311,12 @@ function openEditorOverlay(): void {
       editor.title = (event.target as HTMLInputElement).value;
       clearEditorFieldError('title');
     },
+    onKeyDown: (event) => {
+      if (event.key === 'Enter' && !event.isComposing && editor && !editor.saving) {
+        event.preventDefault();
+        void submitEditor();
+      }
+    },
   });
   titleInput.value = e.title;
   const titleField = registerField(
@@ -1446,6 +1452,12 @@ function openEditorOverlay(): void {
         editor.agent = (event.target as HTMLInputElement).value;
         clearEditorFieldError('agent');
       },
+      onKeyDown: (event) => {
+        if (event.key === 'Enter' && !event.isComposing && editor && !editor.saving) {
+          event.preventDefault();
+          void submitEditor();
+        }
+      },
     });
     agentInput.value = e.agent;
     const agentField = registerField(
@@ -1524,8 +1536,12 @@ function openEditorOverlay(): void {
     icon('close', 15),
   );
 
+  // Deliberately a <div>, not a <form>: OpenChamber runs panels in a sandboxed
+  // iframe with CSP `sandbox allow-scripts` and no allow-forms, so native form
+  // submission (and its submit event) is blocked there. Save uses a click
+  // handler and Enter is handled on the single-line inputs.
   const dialog = h(
-    'form',
+    'div',
     { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'editor-title' },
     h(
       'div',
@@ -1548,13 +1564,12 @@ function openEditorOverlay(): void {
       if (editor && !editor.saving) closeEditorOverlay(true);
     },
   });
-  const saveBtn = h('button', { class: 'btn btn-primary', type: 'submit' });
-  dialog.append(h('div', { class: 'dialog-foot' }, cancelBtn, saveBtn));
-
-  dialog.addEventListener('submit', (event) => {
-    event.preventDefault();
-    void submitEditor();
+  const saveBtn = h('button', {
+    class: 'btn btn-primary',
+    type: 'button',
+    onClick: () => void submitEditor(),
   });
+  dialog.append(h('div', { class: 'dialog-foot' }, cancelBtn, saveBtn));
 
   const overlay = h('div', {
     class: 'overlay',

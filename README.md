@@ -134,6 +134,7 @@ Source layout:
 - `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile), `http.ts` (loopback routes), `main.ts` (env + host client).
 - `src/panel/` — `main.ts` (panel UI), `dom.ts` (DOM/menu helpers), `../panel/styles.css`, `../panel/index.html`.
 - `panel/` and `service/` hold the committed built bundles OpenChamber installs.
+- Panels run in a sandboxed iframe with `sandbox allow-scripts` and no `allow-forms`. Dialogs therefore use `<div role="dialog">` with button click handlers (and Enter handlers on single-line inputs), never native `<form>` submission.
 - `test/domain.test.ts` — unit tests.
 - `scripts/smoke.ts` — end-to-end service smoke test (every route, failure, duplicate start, unlock restriction, restart persistence, mark restore, unreadable state guard).
 
