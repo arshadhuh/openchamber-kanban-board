@@ -251,6 +251,8 @@ function createMockOpenChamberApi() {
     dictationText: 'Add a dictated sentence',
     createdSessions: [] as Array<{ sessionId: string; body: any }>,
     promptCalls: [] as Array<{ sessionId: string; directory: string | null; body: any }>,
+    projectAddCalls: [] as Array<{ path: string }>,
+    projectAddError: null as string | null,
     sessionCounter: 0,
     createError: null as string | null,
     createStatus: 200,
@@ -338,6 +340,37 @@ function createMockOpenChamberApi() {
           return;
         }
         reply(200, { data: { id: `msg_attach_${state.promptCalls.length}` } });
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/openchamber/directory') {
+        let body: any;
+        try {
+          body = JSON.parse(await readRequest(req));
+        } catch {
+          reply(400, { error: 'Bad JSON.' });
+          return;
+        }
+        const requestedPath = typeof body?.path === 'string' ? body.path.trim() : '';
+        state.projectAddCalls.push({ path: requestedPath });
+        if (state.projectAddError) {
+          reply(400, { error: state.projectAddError });
+          return;
+        }
+        if (!requestedPath) {
+          reply(400, { error: 'Path is required' });
+          return;
+        }
+        const resolvedPath = requestedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+        const label = resolvedPath.split('/').filter(Boolean).pop() || resolvedPath;
+        const id = `path_${Buffer.from(resolvedPath, 'utf8').toString('base64url')}`;
+        reply(200, {
+          success: true,
+          restarted: false,
+          path: resolvedPath,
+          settings: {
+            projects: [{ id, path: resolvedPath, label, addedAt: Date.now(), lastOpenedAt: Date.now() }],
+          },
+        });
         return;
       }
       const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
@@ -1607,7 +1640,33 @@ async function main(): Promise<void> {
     }
     assert.deepEqual(await readdir(join(dataDir, 'attachments')), []);
 
-    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, attachments, restart, and corruption guard is healthy.');
+    console.log('14. Add project through OpenChamber local API');
+    const projectAddsBefore = openChamberApi.state.projectAddCalls.length;
+    const newProjectPath = 'C:\\Users\\Admin\\Desktop\\Projects\\new-app';
+    reply = await request(service, token, 'POST', '/projects/add', { path: newProjectPath });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.ok, true);
+    assert.equal(reply.json.path, 'C:/Users/Admin/Desktop/Projects/new-app');
+    assert.equal(reply.json.project.directory, 'C:/Users/Admin/Desktop/Projects/new-app');
+    assert.equal(reply.json.project.label, 'new-app');
+    assert.match(reply.json.project.id, /^path_/);
+    assert.equal(openChamberApi.state.projectAddCalls.length, projectAddsBefore + 1);
+    assert.deepEqual(openChamberApi.state.projectAddCalls.at(-1), { path: newProjectPath });
+
+    reply = await request(service, token, 'POST', '/projects/add', { path: '   ' });
+    assert.equal(reply.status, 400);
+    assert.equal(reply.json.code, 'VALIDATION');
+    reply = await request(service, token, 'GET', '/projects/add');
+    assert.equal(reply.status, 405);
+
+    openChamberApi.state.projectAddError = 'Directory does not exist.';
+    reply = await request(service, token, 'POST', '/projects/add', { path: 'C:/missing/folder' });
+    assert.equal(reply.status, 502);
+    assert.equal(reply.json.code, 'PROJECT_ADD_FAILED');
+    assert.equal(reply.json.error, 'Directory does not exist.');
+    openChamberApi.state.projectAddError = null;
+
+    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, attachments, project add, restart, and corruption guard is healthy.');
   } catch (error) {
     for (const proc of opened) {
       try {

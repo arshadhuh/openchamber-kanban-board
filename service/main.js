@@ -2943,8 +2943,78 @@ function createOpenChamberDictationTranscriber(options = {}) {
   };
 }
 
+// src/service/projects.ts
+import { readFile as readFile6 } from "node:fs/promises";
+var PROJECT_PATH_MAX = 4096;
+function normalizeProjectPath(value) {
+  return value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+function fallbackProjectId(directory) {
+  const normalized = directory.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  return `path_${Buffer.from(normalized, "utf8").toString("base64url")}`;
+}
+function fallbackProjectLabel(directory) {
+  const parts = directory.replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? directory;
+}
+async function addOpenChamberProject(requestedPath, options = {}) {
+  const path = requestedPath.trim();
+  if (!path)
+    throw new Error("Enter a project folder path.");
+  if (path.length > PROJECT_PATH_MAX)
+    throw new Error("The project folder path is too long.");
+  const settingsPath = options.settingsPath ?? openChamberSettingsPath();
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  let settingsText = null;
+  try {
+    settingsText = await readFile6(settingsPath, "utf8");
+  } catch {
+    settingsText = null;
+  }
+  const port = settingsText ? parseOpenChamberDesktopPort(settingsText) : null;
+  if (port === null) {
+    throw new Error("OpenChamber desktop port is not available in settings.json.");
+  }
+  let response;
+  try {
+    response = await fetchImpl(`http://127.0.0.1:${port}/api/openchamber/directory`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ path }),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    throw new Error(`OpenChamber's local API is unreachable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const text = await response.text().catch(() => "");
+  let payload = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const detail = isRecord(payload) && typeof payload.error === "string" ? payload.error.trim() : "";
+    throw new Error(detail || `OpenChamber answered HTTP ${response.status}${text.trim() ? `: ${text.trim().slice(0, 200)}` : ""}`);
+  }
+  const resolvedPath = isRecord(payload) && typeof payload.path === "string" && payload.path.trim() ? payload.path.trim() : path;
+  const settings = isRecord(payload) && isRecord(payload.settings) ? payload.settings : null;
+  const projectRows = settings && Array.isArray(settings.projects) ? settings.projects : [];
+  const wantedPath = normalizeProjectPath(resolvedPath);
+  const row = projectRows.find((entry) => isRecord(entry) && typeof entry.path === "string" && normalizeProjectPath(entry.path) === wantedPath);
+  const rowId = isRecord(row) && typeof row.id === "string" ? row.id.trim() : "";
+  const rowLabel = isRecord(row) && typeof row.label === "string" ? row.label.trim() : "";
+  const project = {
+    id: rowId || fallbackProjectId(resolvedPath),
+    label: rowLabel || fallbackProjectLabel(resolvedPath),
+    directory: resolvedPath
+  };
+  return { path: resolvedPath, project };
+}
+
 // src/service/store.ts
-import { mkdir as mkdir2, open as open2, readFile as readFile6, rename as rename2, unlink as unlink2 } from "node:fs/promises";
+import { mkdir as mkdir2, open as open2, readFile as readFile7, rename as rename2, unlink as unlink2 } from "node:fs/promises";
 import { join as join5 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
@@ -2979,7 +3049,7 @@ class StateStore {
   async load(now) {
     let raw;
     try {
-      raw = await readFile6(this.filePath, "utf8");
+      raw = await readFile7(this.filePath, "utf8");
     } catch (error) {
       if (isNotFound2(error)) {
         this.state = emptyState();
@@ -3192,6 +3262,25 @@ async function handleRequest(req, res, options) {
     const body = await readJson(req);
     const { card } = await service.createCard(body ?? {});
     sendJson(res, 201, { ok: true, card });
+    return;
+  }
+  if (path === "/projects/add") {
+    if (method !== "POST")
+      return methodNotAllowed(res, ["POST"]);
+    const body = await readJson(req);
+    if (!isRecord(body))
+      throw new KanbanError("VALIDATION", "Request body must be a JSON object.", 400);
+    const requestedPath = typeof body.path === "string" ? body.path.trim() : "";
+    if (!requestedPath)
+      throw new KanbanError("VALIDATION", "path is required.", 400);
+    try {
+      const result = await addOpenChamberProject(requestedPath);
+      sendJson(res, 200, { ok: true, ...result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message.trim() : "";
+      const friendly = message.startsWith("OpenChamber's local API is unreachable") ? "Couldn't reach OpenChamber to add the project. Make sure the desktop app is running." : message.startsWith("OpenChamber desktop port") ? "Couldn't find OpenChamber's local server. Make sure the desktop app is running." : message || "Couldn't add the project.";
+      throw new KanbanError("PROJECT_ADD_FAILED", friendly, 502);
+    }
     return;
   }
   if (path === "/reconcile") {

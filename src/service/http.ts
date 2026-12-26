@@ -6,6 +6,7 @@ import { SESSION_EVENTS_PATH, readSessionEventRequest, type GuestSessionEventRes
 import { ATTACHMENT_MAX_BYTES, KanbanError, isRecord } from '../shared/domain.ts';
 import { KanbanService } from './app.ts';
 import { createOpenChamberDictationTranscriber } from './dictation.ts';
+import { addOpenChamberProject } from './projects.ts';
 import { StateWriteError } from './store.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -168,6 +169,27 @@ async function handleRequest(
     const body = await readJson(req);
     const { card } = await service.createCard(body ?? {});
     sendJson(res, 201, { ok: true, card });
+    return;
+  }
+
+  if (path === '/projects/add') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const body = await readJson(req);
+    if (!isRecord(body)) throw new KanbanError('VALIDATION', 'Request body must be a JSON object.', 400);
+    const requestedPath = typeof body.path === 'string' ? body.path.trim() : '';
+    if (!requestedPath) throw new KanbanError('VALIDATION', 'path is required.', 400);
+    try {
+      const result = await addOpenChamberProject(requestedPath);
+      sendJson(res, 200, { ok: true, ...result });
+    } catch (error) {
+      const message = error instanceof Error ? error.message.trim() : '';
+      const friendly = message.startsWith("OpenChamber's local API is unreachable")
+        ? "Couldn't reach OpenChamber to add the project. Make sure the desktop app is running."
+        : message.startsWith('OpenChamber desktop port')
+          ? "Couldn't find OpenChamber's local server. Make sure the desktop app is running."
+          : message || "Couldn't add the project.";
+      throw new KanbanError('PROJECT_ADD_FAILED', friendly, 502);
+    }
     return;
   }
 

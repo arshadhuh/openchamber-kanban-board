@@ -1365,10 +1365,18 @@ button.chip:disabled {
 }
 
 .editor-dialog .project-field {
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.editor-dialog .project-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   max-width: 100%;
 }
@@ -1441,6 +1449,80 @@ button.chip:disabled {
 
 .editor-dialog .project-field.has-error .project-pick {
   border-color: color-mix(in srgb, var(--kb-error) 58%, var(--kb-border));
+}
+
+.editor-dialog .project-add-btn {
+  width: 27px;
+  height: 27px;
+  border: 1px solid var(--kb-border);
+  border-radius: calc(var(--kb-radius) - 2px);
+  background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
+  color: var(--kb-muted);
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.editor-dialog .project-add-btn:hover:not(:disabled),
+.editor-dialog .project-add-btn[aria-expanded='true'] {
+  border-color: color-mix(in srgb, var(--kb-border) 58%, var(--kb-fg));
+  background: var(--kb-hover);
+  color: var(--kb-fg);
+}
+
+.editor-dialog .project-add-btn:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.editor-dialog .project-add-btn:disabled:hover {
+  border-color: var(--kb-border);
+  background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
+  color: var(--kb-muted);
+}
+
+.editor-dialog .project-add-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  width: min(360px, 100%);
+  margin-top: 2px;
+  padding: 9px;
+  border: 1px solid var(--kb-border);
+  border-radius: var(--kb-radius);
+  background: color-mix(in srgb, var(--kb-elevated) 88%, var(--kb-bg));
+  box-shadow: 0 8px 22px rgb(0 0 0 / 0.18);
+}
+
+.editor-dialog .project-add-panel[hidden] {
+  display: none;
+}
+
+.editor-dialog .project-add-label {
+  color: var(--kb-muted);
+}
+
+.editor-dialog .project-add-input {
+  height: 30px;
+  padding: 0 8px;
+  font-size: 0.78rem;
+}
+
+.editor-dialog .project-add-hint {
+  margin: 0;
+  color: var(--kb-muted);
+  font-size: 0.6875rem;
+  line-height: 1.4;
+}
+
+.editor-dialog .project-add-error {
+  margin: 0;
+}
+
+.editor-dialog .project-add-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 1px;
 }
 
 .editor-dialog .dialog-body {

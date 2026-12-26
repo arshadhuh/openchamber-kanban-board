@@ -35,6 +35,7 @@ type Props = {
   'aria-labelledby'?: string;
   'aria-describedby'?: string;
   'aria-haspopup'?: string;
+  'aria-controls'?: string;
   'aria-live'?: string;
   'aria-current'?: string;
   'data-tooltip'?: string;
