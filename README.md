@@ -133,4 +133,4 @@ See [AGENTS.md](AGENTS.md) for architecture, service API, storage schema, tests,
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE) © 2026 Arshad Ahmad
