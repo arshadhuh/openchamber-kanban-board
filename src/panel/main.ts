@@ -83,7 +83,6 @@ let reconcileIssue: {
 const cardErrors = new Map<string, string>();
 const pendingActions = new Set<string>();
 let newCardBusy = false;
-let confirmRetryId: string | null = null;
 
 type MoveTarget = Extract<Column, 'draft' | 'ready' | 'done'>;
 type DragState = { cardId: string; targets: Column[] };
@@ -312,12 +311,6 @@ function afterStateChanged(): void {
     if (deleteDialog && !board.state.cards.some((entry) => entry.id === deleteDialog?.cardId)) {
       closeDeleteOverlay(false);
       boardNotice = 'That card no longer exists.';
-    }
-    if (confirmRetryId) {
-      const card = board.state.cards.find((entry) => entry.id === confirmRetryId);
-      const stillFailed = card && card.column === 'in-progress' && card.startAttempt
-        && (card.startAttempt.state === 'failed' || card.startAttempt.state === 'interrupted');
-      if (!stillFailed) confirmRetryId = null;
     }
     for (const id of [...cardErrors.keys()]) {
       if (!board.state.cards.some((entry) => entry.id === id)) cardErrors.delete(id);
@@ -626,11 +619,19 @@ function renderAll(): void {
   renderBoard();
 }
 
-// Manual moves available by dragging a card to another section. Starting work,
-// retrying a failed start, and session-driven Review moves are not included.
-function manualMoveTargets(card: KanbanCard): MoveTarget[] {
+function isFailedOrInterruptedStart(card: KanbanCard): boolean {
+  const attempt = card.startAttempt;
+  return card.column === 'in-progress' && !card.linkedSessionId && Boolean(attempt)
+    && (attempt?.state === 'failed' || attempt?.state === 'interrupted');
+}
+
+// Moves available by dragging a card to another section. Session-driven Review
+// moves stay automatic; Ready -> In Progress starts work, and dragging a failed
+// In Progress card back to Ready clears the failed start.
+function manualMoveTargets(card: KanbanCard): Column[] {
   if (card.column === 'draft') return ['ready'];
-  if (card.column === 'ready' && !card.linkedSessionId && !card.startAttempt) return ['draft'];
+  if (card.column === 'ready' && !card.linkedSessionId && !card.startAttempt) return ['draft', 'in-progress'];
+  if (isFailedOrInterruptedStart(card)) return ['ready'];
   if (card.column === 'review') return ['done'];
   return [];
 }
@@ -745,7 +746,11 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
         const card = board.state?.cards.find((entry) => entry.id === active.cardId);
         finishDrag();
         if (!card || card.column === column) return;
-        if (column === 'draft' || column === 'ready' || column === 'done') {
+        if (card.column === 'ready' && column === 'in-progress') {
+          void handleStart(card);
+        } else if (isFailedOrInterruptedStart(card) && column === 'ready') {
+          void handleReturnToReady(card);
+        } else if (column === 'draft' || column === 'ready' || column === 'done') {
           void handleMove(card, column);
         }
       },
@@ -767,42 +772,6 @@ function isCardPending(cardId: string): boolean {
     if (key.startsWith(`${cardId}:`)) return true;
   }
   return false;
-}
-
-function pendingActionFor(cardId: string): string | null {
-  for (const key of pendingActions) {
-    if (key.startsWith(`${cardId}:`)) return key.slice(cardId.length + 1);
-  }
-  return null;
-}
-
-function actionButton(
-  label: string,
-  onClick: () => void,
-  options: {
-    variant?: 'primary' | 'secondary' | 'ghost' | 'ghost-danger';
-    icon?: IconName;
-    disabled?: boolean;
-    loading?: boolean;
-    title?: string;
-  } = {},
-): HTMLButtonElement {
-  const variantClass = options.variant === 'ghost-danger'
-    ? 'btn-ghost btn-danger-text'
-    : `btn-${options.variant ?? 'secondary'}`;
-  return h(
-    'button',
-    {
-      class: `btn btn-sm ${variantClass}`,
-      type: 'button',
-      disabled: options.disabled || options.loading,
-      title: options.title,
-      'aria-busy': options.loading ? 'true' : undefined,
-      onClick,
-    },
-    options.loading ? h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }) : options.icon ? icon(options.icon, 12) : null,
-    h('span', { text: label }),
-  );
 }
 
 function readinessError(card: Pick<KanbanCard, 'title' | 'prompt' | 'project'>): string | null {
@@ -877,11 +846,7 @@ function renderProjectChip(card: KanbanCard, disabled: boolean): HTMLElement {
 
 function renderCard(card: KanbanCard): HTMLElement {
   const busy = isCardPending(card.id) || Boolean(board.storageError);
-  const pendingAction = pendingActionFor(card.id);
   const attempt = card.startAttempt;
-  const failedOrInterrupted = card.column === 'in-progress' && !card.linkedSessionId && attempt
-    && (attempt.state === 'failed' || attempt.state === 'interrupted');
-  const confirmingRetry = confirmRetryId === card.id && Boolean(failedOrInterrupted);
 
   const title = h('h3', {
     class: `card-title${card.title.trim() ? '' : ' is-empty'}`,
@@ -973,78 +938,11 @@ function renderCard(card: KanbanCard): HTMLElement {
     );
   }
 
-  if (confirmingRetry) {
-    parts.push(
-      h(
-        'div',
-        { class: 'card-confirm', role: 'alert' },
-        h('p', {
-          text: 'Retry start? OpenChamber may already have created a session that this card never learned about. Check your sessions first — retrying can create another session.',
-        }),
-        h(
-          'div',
-          { class: 'card-confirm-actions' },
-          actionButton('Retry start anyway', () => void handleRetryStart(card), {
-            variant: 'primary',
-            disabled: busy,
-            loading: pendingAction === 'retry',
-          }),
-          actionButton('Cancel', () => {
-            confirmRetryId = null;
-            renderBoard();
-          }, { variant: 'secondary' }),
-        ),
-      ),
-    );
-  } else {
-    const actions = h('div', { class: 'card-actions' });
-    const add = (label: string, onClick: () => void, options: Parameters<typeof actionButton>[2] = {}): void => {
-      actions.append(actionButton(label, onClick, { disabled: busy, ...options }));
-    };
-
-    if (card.column === 'ready') {
-      add('Start work', () => void handleStart(card), {
-        variant: 'primary',
-        icon: 'play',
-        loading: pendingAction === 'start',
-        title: "Starts a new OpenChamber session in the card's project.",
-      });
-    } else if (card.column === 'in-progress') {
-      if (card.linkedSessionId) {
-        add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
-      } else if (failedOrInterrupted) {
-        add('Retry start', () => {
-          confirmRetryId = card.id;
-          renderBoard();
-        }, {
-          variant: 'primary',
-          icon: 'retry',
-          title: 'Warns first: OpenChamber may already have created a session for the failed start.',
-        });
-        add('Return to Ready', () => void handleReturnToReady(card), {
-          variant: 'secondary',
-          icon: 'arrowLeft',
-          title: 'Clears the failed start. The prompt stays locked until you move the card back to Draft.',
-        });
-      }
-    } else if (card.column === 'review') {
-      if (card.linkedSessionId) {
-        add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
-      }
-    } else if (card.column === 'done') {
-      if (card.linkedSessionId) {
-        add('Open session', () => void handleOpenSession(card), { variant: 'secondary', icon: 'open' });
-      }
-    }
-
-    if (actions.childNodes.length > 0) parts.push(actions);
-  }
-
   // The whole card opens the editor modal (read-only for Done cards), which
-  // also holds Delete. Buttons inside the card keep their own click behavior.
-  // Draft/Ready/Review cards can also be dragged onto valid target sections.
-  const cardAction = confirmingRetry || busy ? null : () => openEditorForEdit(card.id);
-  const moveTargets = confirmingRetry || busy ? [] : manualMoveTargets(card);
+  // holds the card-level actions (Open session, Retry start, Delete). Cards
+  // are moved by dragging them onto valid target sections.
+  const cardAction = busy ? null : () => openEditorForEdit(card.id);
+  const moveTargets = busy ? [] : manualMoveTargets(card);
   const draggable = moveTargets.length > 0;
 
   return h(
@@ -1154,7 +1052,6 @@ function handleMove(card: KanbanCard, to: MoveTarget): Promise<void> {
       if (problem) throw new Error(problem);
     }
     await api('POST', `/cards/${encodeURIComponent(card.id)}/transition`, { to, expectedRevision: card.revision });
-    confirmRetryId = null;
     await reloadState();
   });
 }
@@ -1171,7 +1068,6 @@ function handleStart(card: KanbanCard): Promise<void> {
 function handleRetryStart(card: KanbanCard): Promise<void> {
   return runCardAction(card.id, 'retry', async () => {
     await api('POST', `/cards/${encodeURIComponent(card.id)}/retry-start`, { expectedRevision: card.revision });
-    confirmRetryId = null;
     await reloadState();
   });
 }
@@ -1179,7 +1075,6 @@ function handleRetryStart(card: KanbanCard): Promise<void> {
 function handleReturnToReady(card: KanbanCard): Promise<void> {
   return runCardAction(card.id, 'return', async () => {
     await api('POST', `/cards/${encodeURIComponent(card.id)}/return-to-ready`, { expectedRevision: card.revision });
-    confirmRetryId = null;
     await reloadState();
   });
 }
@@ -1276,6 +1171,8 @@ type EditorView = {
   cancelBtn: HTMLButtonElement;
   closeBtn: HTMLButtonElement;
   deleteBtn: HTMLButtonElement | null;
+  openSessionBtn: HTMLButtonElement | null;
+  retryBtn: HTMLButtonElement | null;
 };
 
 let editor: EditorState | null = null;
@@ -1650,6 +1547,57 @@ function openEditorOverlay(): void {
     icon('close', 15),
   );
 
+  const editCard = e.mode === 'edit' && e.cardId
+    ? board.state?.cards.find((entry) => entry.id === e.cardId) ?? null
+    : null;
+  const failedStart = Boolean(editCard && isFailedOrInterruptedStart(editCard));
+
+  let retryBtn: HTMLButtonElement | null = null;
+  const retryConfirmEl = failedStart
+    ? h(
+        'div',
+        { class: 'card-confirm', role: 'alert', hidden: true },
+        h('p', {
+          text: 'Retry start? OpenChamber may already have created a session that this card never learned about. Check your sessions first — retrying can create another session.',
+        }),
+        h(
+          'div',
+          { class: 'card-confirm-actions' },
+          h(
+            'button',
+            {
+              class: 'btn btn-sm btn-primary',
+              type: 'button',
+              onClick: () => {
+                if (!editor || editor.saving || editor.pickingModel) return;
+                const card = board.state?.cards.find((entry) => entry.id === editor?.cardId);
+                if (!card || !isFailedOrInterruptedStart(card)) {
+                  closeEditorOverlay(false);
+                  void reloadState();
+                  return;
+                }
+                closeEditorOverlay(false);
+                void handleRetryStart(card);
+              },
+            },
+            h('span', { text: 'Retry start anyway' }),
+          ),
+          h(
+            'button',
+            {
+              class: 'btn btn-sm btn-secondary',
+              type: 'button',
+              onClick: () => {
+                if (retryConfirmEl) retryConfirmEl.hidden = true;
+                retryBtn?.focus();
+              },
+            },
+            h('span', { text: 'Cancel' }),
+          ),
+        ),
+      )
+    : null;
+
   // Deliberately a <div>, not a <form>: OpenChamber runs panels in a sandboxed
   // iframe with CSP `sandbox allow-scripts` and no allow-forms, so native form
   // submission (and its submit event) is blocked there. Save uses a click
@@ -1668,7 +1616,7 @@ function openEditorOverlay(): void {
       ),
       closeBtn,
     ),
-    h('div', { class: 'dialog-body' }, ...controls, formError),
+    h('div', { class: 'dialog-body' }, ...controls, retryConfirmEl, formError),
   );
   const cancelBtn = h('button', {
     class: 'btn btn-secondary',
@@ -1683,11 +1631,48 @@ function openEditorOverlay(): void {
     type: 'button',
     onClick: () => void submitEditor(),
   });
+  const openSessionBtn = editCard?.linkedSessionId
+    ? h(
+        'button',
+        {
+          class: 'btn btn-secondary',
+          type: 'button',
+          onClick: () => {
+            if (!editor || editor.saving || editor.pickingModel) return;
+            const card = board.state?.cards.find((entry) => entry.id === editor?.cardId);
+            if (!card || !card.linkedSessionId) return;
+            closeEditorOverlay(false);
+            void handleOpenSession(card);
+          },
+        },
+        icon('open', 14),
+        h('span', { text: 'Open session' }),
+      )
+    : null;
+  retryBtn = failedStart
+    ? h(
+        'button',
+        {
+          class: 'btn btn-secondary',
+          type: 'button',
+          title: 'Warns first: OpenChamber may already have created a session for the failed start.',
+          onClick: () => {
+            if (!editor || editor.saving || editor.pickingModel) return;
+            if (retryConfirmEl) {
+              retryConfirmEl.hidden = false;
+              retryConfirmEl.scrollIntoView({ block: 'nearest' });
+            }
+          },
+        },
+        icon('retry', 14),
+        h('span', { text: 'Retry start' }),
+      )
+    : null;
   const deleteBtn = e.mode === 'edit' && e.cardId
     ? h(
         'button',
         {
-          class: 'btn btn-ghost btn-danger-text editor-delete-btn',
+          class: 'btn btn-ghost btn-danger-text',
           type: 'button',
           title: 'Delete this card. The OpenChamber session is not deleted.',
           onClick: () => {
@@ -1706,7 +1691,8 @@ function openEditorOverlay(): void {
         h('span', { text: 'Delete' }),
       )
     : null;
-  dialog.append(h('div', { class: 'dialog-foot' }, deleteBtn, cancelBtn, saveBtn));
+  const footerActions = h('div', { class: 'dialog-foot-left' }, openSessionBtn, retryBtn, deleteBtn);
+  dialog.append(h('div', { class: 'dialog-foot' }, footerActions, cancelBtn, saveBtn));
 
   const overlay = h('div', {
     class: 'overlay',
@@ -1749,6 +1735,8 @@ function openEditorOverlay(): void {
     cancelBtn,
     closeBtn,
     deleteBtn,
+    openSessionBtn,
+    retryBtn,
   };
 
   syncEditorDom();
@@ -1875,7 +1863,9 @@ function syncEditorDom(): void {
   view.cancelBtn.textContent = readOnlyDone ? 'Close' : 'Cancel';
   view.saveBtn.hidden = readOnlyDone;
   view.saveBtn.disabled = busy || e.pickingModel;
-  if (view.deleteBtn) view.deleteBtn.disabled = busy || e.pickingModel;
+  for (const actionBtn of [view.openSessionBtn, view.retryBtn, view.deleteBtn]) {
+    if (actionBtn) actionBtn.disabled = busy || e.pickingModel;
+  }
   clear(view.saveBtn);
   if (busy) {
     view.saveBtn.append(
@@ -2227,7 +2217,6 @@ async function confirmDeleteCard(): Promise<void> {
     const id = d.cardId;
     closeDeleteOverlay(true);
     cardErrors.delete(id);
-    if (confirmRetryId === id) confirmRetryId = null;
     await reloadState();
   } catch (error) {
     if (deleteDialog !== d) return;

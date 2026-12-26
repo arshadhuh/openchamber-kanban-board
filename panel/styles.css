@@ -952,7 +952,11 @@ button.chip:disabled {
   border-top: 1px solid color-mix(in srgb, var(--kb-border) 75%, transparent);
 }
 
-.dialog-foot .editor-delete-btn {
+.dialog-foot-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
   margin-right: auto;
 }
 
