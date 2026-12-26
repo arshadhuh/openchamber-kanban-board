@@ -916,6 +916,16 @@ button.chip:disabled {
   border-bottom: 1px solid color-mix(in srgb, var(--kb-border) 75%, transparent);
 }
 
+.dialog-head > .field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.title-input {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
 .dialog-heading {
   flex: 1 1 auto;
   min-width: 0;

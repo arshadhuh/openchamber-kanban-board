@@ -1220,7 +1220,6 @@ type EditorView = {
   modelValue: HTMLElement | null;
   chooseModelBtn: HTMLButtonElement | null;
   useDefaultBtn: HTMLButtonElement | null;
-  modelHelp: HTMLParagraphElement | null;
   variantSelect: HTMLSelectElement | null;
   agentSelect: HTMLSelectElement | null;
   fieldWraps: Map<string, HTMLElement>;
@@ -1376,9 +1375,9 @@ function openEditorForEdit(cardId: string): void {
   openEditorOverlay();
 }
 
-function editorLockedPromptText(state: EditorState): string {
-  if (state.column === 'ready') return 'Locked in Ready. Move the card back to Draft to edit the prompt.';
-  if (state.column === 'draft') return "The prompt locks when the card moves to Ready. Saving doesn't move it.";
+function editorLockedPromptText(state: EditorState): string | null {
+  if (state.column === 'draft') return null;
+  if (state.column === 'ready') return 'Locked. Move the card back to Draft to edit the prompt.';
   return 'Locked once work starts. Move the card back to Draft to edit it.';
 }
 
@@ -1409,10 +1408,11 @@ function openEditorOverlay(): void {
 
   // Title
   const titleInput = h('input', {
-    class: 'text-input',
+    class: 'text-input title-input',
     id: 'kb-title',
     type: 'text',
-    placeholder: 'What should get done?',
+    placeholder: 'Session Title',
+    'aria-label': 'Session Title',
     maxLength: TITLE_MAX,
     autocomplete: 'off',
     spellcheck: false,
@@ -1432,7 +1432,7 @@ function openEditorOverlay(): void {
   titleInput.value = e.title;
   const titleField = registerField(
     'title',
-    h('div', { class: 'field' }, h('label', { class: 'field-label', htmlFor: 'kb-title', text: 'Title' }), titleInput, makeError('title')),
+    h('div', { class: 'field title-field' }, titleInput, makeError('title')),
   );
 
   // Prompt
@@ -1457,12 +1457,15 @@ function openEditorOverlay(): void {
     },
   });
   promptInput.value = e.prompt;
-  const promptHelp = h(
-    'p',
-    { class: 'field-help' },
-    promptEditable ? null : icon('lock', 11),
-    h('span', { text: editorLockedPromptText(e) }),
-  );
+  const lockedPromptText = editorLockedPromptText(e);
+  const promptHelp = lockedPromptText
+    ? h(
+        'p',
+        { class: 'field-help' },
+        icon('lock', 11),
+        h('span', { text: lockedPromptText }),
+      )
+    : null;
   const promptField = registerField(
     'prompt',
     h(
@@ -1489,9 +1492,6 @@ function openEditorOverlay(): void {
       }
     },
   });
-  const projectHelpText = projectEditable
-    ? 'Editable in Draft and Ready; locks when work starts.'
-    : 'Project is locked once work starts.';
   const projectField = registerField(
     'project',
     h(
@@ -1500,18 +1500,16 @@ function openEditorOverlay(): void {
       h('label', { class: 'field-label', htmlFor: 'kb-project', text: 'Project' }),
       projectSelect,
       makeError('project'),
-      h('p', { class: 'field-help', text: projectHelpText }),
     ),
   );
 
   let modelValue: HTMLElement | null = null;
   let chooseModelBtn: HTMLButtonElement | null = null;
   let useDefaultBtn: HTMLButtonElement | null = null;
-  let modelHelp: HTMLParagraphElement | null = null;
   let variantSelect: HTMLSelectElement | null = null;
   let agentSelect: HTMLSelectElement | null = null;
 
-  const controls: HTMLElement[] = [titleField, promptField, projectField];
+  const controls: HTMLElement[] = [promptField, projectField];
 
   if (modelAgentEditable) {
     modelValue = h('span', { class: 'model-value' });
@@ -1538,7 +1536,6 @@ function openEditorOverlay(): void {
       },
       h('span', { text: 'Use default' }),
     );
-    modelHelp = h('p', { class: 'field-help' });
     const modelField = registerField(
       'model',
       h(
@@ -1547,7 +1544,6 @@ function openEditorOverlay(): void {
         h('span', { class: 'field-label', text: 'Model' }),
         h('div', { class: 'model-row' }, modelValue, h('div', { class: 'model-actions' }, chooseModelBtn, useDefaultBtn)),
         makeError('model'),
-        modelHelp,
       ),
     );
 
@@ -1570,7 +1566,6 @@ function openEditorOverlay(): void {
         h('label', { class: 'field-label', htmlFor: 'kb-variant', text: 'Thinking' }),
         variantSelect,
         makeError('variant'),
-        h('p', { class: 'field-help', text: `Overrides OpenChamber's default thinking level (${defaultVariantText()}).` }),
       ),
     );
 
@@ -1592,7 +1587,6 @@ function openEditorOverlay(): void {
         h('label', { class: 'field-label', htmlFor: 'kb-agent', text: 'Agent' }),
         agentSelect,
         makeError('agent'),
-        h('p', { class: 'field-help', text: `Agents come from OpenChamber. Default (${defaultAgentText()}) leaves the choice to OpenChamber.` }),
       ),
     );
     controls.push(modelField, variantField, agentField);
@@ -1637,16 +1631,6 @@ function openEditorOverlay(): void {
     icon('alert', 14),
     h('div', { class: 'form-error-body' }, formErrorText, reloadBtn),
   );
-
-  const subtitle = e.mode === 'create'
-    ? 'Capture a prompt idea in Draft. Creating a card moves nothing.'
-    : e.column === 'draft'
-      ? 'Draft: title, prompt, project, model, thinking, and agent are editable. Saving does not move the card.'
-      : e.column === 'ready'
-        ? 'Ready: title, project, model, thinking, and agent can still change. The prompt is locked.'
-        : e.column === 'done'
-          ? 'Done: this card is read-only. Delete removes the card, not its session.'
-          : 'Only the title can be edited here. Prompt, project, model, thinking, and agent are locked.';
 
   const closeBtn = h(
     'button',
@@ -1711,18 +1695,8 @@ function openEditorOverlay(): void {
   // handler and Enter is handled on the single-line inputs.
   const dialog = h(
     'div',
-    { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'editor-title' },
-    h(
-      'div',
-      { class: 'dialog-head' },
-      h(
-        'div',
-        { class: 'dialog-heading' },
-        h('h2', { class: 'dialog-title', id: 'editor-title', text: e.mode === 'create' ? 'New card' : 'Edit card' }),
-        h('p', { class: 'dialog-sub', text: subtitle }),
-      ),
-      closeBtn,
-    ),
+    { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': e.mode === 'create' ? 'New card' : 'Edit card' },
+    h('div', { class: 'dialog-head' }, titleField, closeBtn),
     h('div', { class: 'dialog-body' }, ...controls, retryConfirmEl, formError),
   );
   const cancelBtn = h('button', {
@@ -1831,7 +1805,6 @@ function openEditorOverlay(): void {
     modelValue,
     chooseModelBtn,
     useDefaultBtn,
-    modelHelp,
     variantSelect,
     agentSelect,
     fieldWraps,
@@ -1959,11 +1932,6 @@ function syncEditorDom(): void {
     if (view.useDefaultBtn) {
       view.useDefaultBtn.disabled = busy || e.pickingModel || e.model === null;
       view.useDefaultBtn.title = `Use OpenChamber's default (${defaultModelText()})`;
-    }
-    if (view.modelHelp) {
-      view.modelHelp.textContent = pickerAvailable
-        ? `OpenChamber's picker lists models for the currently open project. Unset uses the OpenChamber default (${defaultModelText()}).`
-        : `The model picker isn't available in this OpenChamber version. OpenChamber's default (${defaultModelText()}) will be used.`;
     }
     if (view.variantSelect) {
       fillVariantSelect(view.variantSelect, e.variant, busy);
