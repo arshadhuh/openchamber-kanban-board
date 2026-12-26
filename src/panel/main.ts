@@ -605,14 +605,6 @@ function renderNotices(): void {
 // Board rendering
 // ---------------------------------------------------------------------------
 
-const COLUMN_EMPTY: Record<Column, string> = {
-  draft: 'No drafts yet. Use New card to capture a prompt idea.',
-  ready: 'Nothing ready. Move a completed draft here to lock its prompt and choose a model or agent.',
-  'in-progress': 'No active work. Start work on a Ready card to open an OpenChamber session.',
-  review: 'Nothing to review. Cards land here when their session needs input, finishes, or fails.',
-  done: 'Nothing finished yet. Move a reviewed card here when the work is complete.',
-};
-
 function renderAll(): void {
   renderHeader();
   renderNotices();
@@ -704,18 +696,20 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
   const label = COLUMN_LABELS[column];
   const body = h('div', { class: 'column-body' });
   if (cards.length === 0) {
-    const empty = h('div', { class: 'column-empty' }, h('p', { text: COLUMN_EMPTY[column] }));
     if (column === 'draft') {
-      empty.append(
+      body.append(
         h(
-          'button',
-          { class: 'btn btn-sm btn-secondary', type: 'button', disabled: !canWrite() || newCardBusy, onClick: () => void handleNewCardClick() },
-          icon('plus', 12),
-          h('span', { text: 'New card' }),
+          'div',
+          { class: 'column-empty' },
+          h(
+            'button',
+            { class: 'btn btn-sm btn-secondary', type: 'button', disabled: !canWrite() || newCardBusy, onClick: () => void handleNewCardClick() },
+            icon('plus', 12),
+            h('span', { text: 'New card' }),
+          ),
         ),
       );
     }
-    body.append(empty);
   } else {
     for (const card of cards) body.append(renderCard(card));
   }
