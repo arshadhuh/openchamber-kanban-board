@@ -41,6 +41,7 @@ export const CHATS_SCOPE: ProjectScope = { id: CHATS_SCOPE_ID, label: CHATS_SCOP
 export const TITLE_MAX = 200;
 export const PROMPT_MAX = 64_000;
 export const AGENT_MAX = 80;
+export const VARIANT_MAX = 64;
 export const PROJECT_ID_MAX = 256;
 export const PROJECT_LABEL_MAX = 200;
 export const MODEL_PROVIDER_MAX = 128;
@@ -76,6 +77,7 @@ export type Card = {
   column: Column;
   project: ProjectScope;
   model: ModelRef | null;
+  variant: string | null;
   agent: string | null;
   linkedSessionId: string | null;
   linkedDirectory: string | null;
@@ -102,6 +104,7 @@ export type StartPayload = {
   prompt: string;
   project: ProjectScope;
   model: ModelRef | null;
+  variant: string | null;
   agent: string | null;
 };
 
@@ -110,6 +113,7 @@ export type HostStartInput = {
   title: string;
   prompt: string;
   model?: string;
+  variant?: string;
   agent?: string;
 };
 
@@ -193,6 +197,16 @@ export function cleanAgent(value: unknown): string | null {
   return agent.length > 0 ? agent : null;
 }
 
+export function cleanVariant(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Thinking level must be text.', 400);
+  const variant = value.trim();
+  if (variant.length > VARIANT_MAX) {
+    throw new KanbanError('VALIDATION', `Thinking level must be at most ${VARIANT_MAX} characters.`, 400);
+  }
+  return variant.length > 0 ? variant : null;
+}
+
 export function cleanModel(value: unknown): ModelRef | null {
   if (value === null || value === undefined) return null;
   if (!isRecord(value)) throw new KanbanError('VALIDATION', 'Model must be a provider and model ID.', 400);
@@ -273,24 +287,31 @@ export type CreateCardInput = {
   title?: unknown;
   prompt?: unknown;
   project?: unknown;
+  model?: unknown;
+  variant?: unknown;
+  agent?: unknown;
 };
 
 export function createCard(state: KanbanState, input: unknown, ctx: { now: number; id: string }): Card {
   if (!isRecord(input)) throw new KanbanError('VALIDATION', 'Card data must be a JSON object.', 400);
-  assertAllowedKeys(input, ['title', 'prompt', 'project'], 'card');
+  assertAllowedKeys(input, ['title', 'prompt', 'project', 'model', 'variant', 'agent'], 'card');
   const title = input.title === undefined ? '' : cleanTitle(input.title);
   const prompt = input.prompt === undefined ? '' : cleanPrompt(input.prompt);
   const project = input.project === undefined
     ? cleanProject(state.lastUsedProject ?? CHATS_SCOPE)
     : cleanProject(input.project);
+  const model = cleanModel(input.model);
+  const variant = cleanVariant(input.variant);
+  const agent = cleanAgent(input.agent);
   const card: Card = {
     id: ctx.id,
     title,
     prompt,
     column: 'draft',
     project,
-    model: null,
-    agent: null,
+    model,
+    variant,
+    agent,
     linkedSessionId: null,
     linkedDirectory: null,
     linkedAt: null,
@@ -312,6 +333,7 @@ export type CardPatch = {
   prompt?: unknown;
   project?: unknown;
   model?: unknown;
+  variant?: unknown;
   agent?: unknown;
 };
 
@@ -370,8 +392,8 @@ export function applyCardPatch(
   }
 
   if (hasOwn(patch, 'model')) {
-    if (card.column !== 'ready') {
-      throw new KanbanError('CARD_LOCKED', 'The model can only be changed in Ready.', 409);
+    if (card.column !== 'draft' && card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The model can only be changed in Draft or Ready.', 409);
     }
     const model = cleanModel(patch.model);
     if (
@@ -384,12 +406,23 @@ export function applyCardPatch(
   }
 
   if (hasOwn(patch, 'agent')) {
-    if (card.column !== 'ready') {
-      throw new KanbanError('CARD_LOCKED', 'The agent can only be changed in Ready.', 409);
+    if (card.column !== 'draft' && card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The agent can only be changed in Draft or Ready.', 409);
     }
     const agent = cleanAgent(patch.agent);
     if (agent !== card.agent) {
       card.agent = agent;
+      changed = true;
+    }
+  }
+
+  if (hasOwn(patch, 'variant')) {
+    if (card.column !== 'draft' && card.column !== 'ready') {
+      throw new KanbanError('CARD_LOCKED', 'The thinking level can only be changed in Draft or Ready.', 409);
+    }
+    const variant = cleanVariant(patch.variant);
+    if (variant !== card.variant) {
+      card.variant = variant;
       changed = true;
     }
   }
@@ -399,10 +432,10 @@ export function applyCardPatch(
 }
 
 export function patchFromBody(input: Dict): { patch: CardPatch; expectedRevision: number } {
-  assertAllowedKeys(input, ['expectedRevision', 'title', 'prompt', 'project', 'model', 'agent'], 'card update');
+  assertAllowedKeys(input, ['expectedRevision', 'title', 'prompt', 'project', 'model', 'variant', 'agent'], 'card update');
   const expectedRevision = readExpectedRevision(input);
   const patch: CardPatch = {};
-  for (const key of ['title', 'prompt', 'project', 'model', 'agent'] as const) {
+  for (const key of ['title', 'prompt', 'project', 'model', 'variant', 'agent'] as const) {
     if (hasOwn(input, key)) patch[key] = input[key];
   }
   if (Object.keys(patch).length === 0) throw new KanbanError('VALIDATION', 'Nothing to update.', 400);
@@ -470,6 +503,7 @@ function snapshotStartPayload(card: Card, attemptId: string): StartPayload {
     prompt: card.prompt,
     project: { ...card.project },
     model: card.model ? { ...card.model } : null,
+    variant: card.variant,
     agent: card.agent,
   };
 }
@@ -481,6 +515,7 @@ export function hostStartInput(payload: StartPayload): HostStartInput {
     prompt: payload.prompt,
   };
   if (payload.model) input.model = `${payload.model.providerID}/${payload.model.modelID}`;
+  if (payload.variant) input.variant = payload.variant;
   if (payload.agent) input.agent = payload.agent;
   return input;
 }
@@ -819,6 +854,14 @@ function storedAgent(value: unknown, name: string): string | null {
   return agent.length > 0 ? agent : null;
 }
 
+function storedVariant(value: unknown, name: string): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'string') fail(`${name} must be text or null.`);
+  const variant = value.trim();
+  if (variant.length > VARIANT_MAX) fail(`${name} is longer than ${VARIANT_MAX} characters.`);
+  return variant.length > 0 ? variant : null;
+}
+
 function storedStartAttempt(value: unknown, name: string): StartAttempt | null {
   if (value === null || value === undefined) return null;
   if (!isRecord(value)) fail(`${name} must be an object or null.`);
@@ -867,6 +910,7 @@ function storedCard(value: unknown, index: number): Card {
 
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
+  const variant = storedVariant(value.variant, `${where}.variant`);
   const agent = storedAgent(value.agent, `${where}.agent`);
 
   const linkedSessionId = value.linkedSessionId ?? null;
@@ -940,6 +984,7 @@ function storedCard(value: unknown, index: number): Card {
     column: cardColumn,
     project,
     model,
+    variant,
     agent,
     linkedSessionId,
     linkedDirectory,

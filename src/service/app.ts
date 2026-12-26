@@ -25,6 +25,8 @@ import {
   type SessionStatus,
   type StartPayload,
 } from '../shared/domain.ts';
+import { readOpenChamberAgents } from './agents.ts';
+import { readOpenChamberDefaults, type OpenChamberDefaults } from './defaults.ts';
 import { StateStore, type Mutation } from './store.ts';
 
 export const STATE_CHANGED_TOPIC = 'state-changed';
@@ -113,6 +115,8 @@ export type KanbanServiceOptions = {
   now?: () => number;
   newId?: () => string;
   log?: (message: string) => void;
+  readDefaults?: () => Promise<OpenChamberDefaults>;
+  readAgents?: () => Promise<string[]>;
 };
 
 export class KanbanService {
@@ -121,6 +125,8 @@ export class KanbanService {
   private readonly now: () => number;
   private readonly newId: () => string;
   private readonly log: (message: string) => void;
+  private readonly readDefaults: () => Promise<OpenChamberDefaults>;
+  private readonly readAgents: () => Promise<string[]>;
 
   private readonly markedSessions = new Set<string>();
   private readonly effects = new Set<Promise<void>>();
@@ -134,6 +140,8 @@ export class KanbanService {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
+    this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
+    this.readAgents = options.readAgents ?? readOpenChamberAgents;
   }
 
   async init(): Promise<{ interruptedIds: string[] }> {
@@ -157,6 +165,14 @@ export class KanbanService {
 
   getState(): { state: KanbanState; storageError: string | null } {
     return { state: this.store.getState(), storageError: this.store.storageError };
+  }
+
+  getDefaults(): Promise<OpenChamberDefaults> {
+    return this.readDefaults();
+  }
+
+  getAgents(): Promise<string[]> {
+    return this.readAgents();
   }
 
   private newAttemptId(): string {

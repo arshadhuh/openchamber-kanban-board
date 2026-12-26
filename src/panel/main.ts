@@ -56,11 +56,19 @@ let projectsState: GuestLoadState = 'loading';
 let projectsError: string | null = null;
 let projectsUnsubscribe: (() => void) | null = null;
 
+type OpenChamberDefaults = {
+  model: string | null;
+  variant: string | null;
+  agent: string | null;
+};
+
 type BoardState = {
   status: 'loading' | 'ready' | 'error';
   state: KanbanState | null;
   storageError: string | null;
   error: string | null;
+  defaults: OpenChamberDefaults;
+  agents: string[];
 };
 
 const board: BoardState = {
@@ -68,7 +76,45 @@ const board: BoardState = {
   state: null,
   storageError: null,
   error: null,
+  defaults: { model: null, variant: null, agent: null },
+  agents: [],
 };
+
+const VARIANT_OPTIONS = ['none', 'low', 'high', 'max'] as const;
+
+function defaultModelText(): string {
+  return board.defaults.model ?? 'OpenChamber default';
+}
+
+function defaultVariantText(): string {
+  return board.defaults.variant ?? 'default';
+}
+
+function defaultAgentText(): string {
+  return board.defaults.agent ?? 'OpenChamber default';
+}
+
+function variantLabel(variant: string | null): string {
+  const trimmed = variant?.trim() ?? '';
+  return trimmed || defaultVariantText();
+}
+
+function modelLabel(model: ModelRef | null, variant: string | null): string {
+  const base = model ? `${model.providerID}/${model.modelID}` : defaultModelText();
+  return `${base} / ${variantLabel(variant)}`;
+}
+
+function previewModelLabel(model: ModelRef | null, variant: string | null): string {
+  const full = model ? model.modelID : defaultModelText();
+  const segments = full.split('/');
+  const short = segments[segments.length - 1]?.trim() || full;
+  return `${short} / ${variantLabel(variant)}`;
+}
+
+function agentLabel(agent: string | null): string {
+  const trimmed = agent?.trim() ?? '';
+  return trimmed || defaultAgentText();
+}
 
 let refreshError: string | null = null;
 let boardNotice: string | null = null;
@@ -320,9 +366,17 @@ function afterStateChanged(): void {
 
 async function fetchStateOnce(): Promise<void> {
   try {
-    const data = await api<{ ok: true; state: KanbanState; storageError: string | null }>('GET', '/state');
+    const data = await api<{ ok: true; state: KanbanState; storageError: string | null; defaults?: OpenChamberDefaults; agents?: string[] }>('GET', '/state');
     board.state = data.state;
     board.storageError = data.storageError ?? null;
+    board.defaults = {
+      model: typeof data.defaults?.model === 'string' && data.defaults.model.trim() ? data.defaults.model.trim() : null,
+      variant: typeof data.defaults?.variant === 'string' && data.defaults.variant.trim() ? data.defaults.variant.trim() : null,
+      agent: typeof data.defaults?.agent === 'string' && data.defaults.agent.trim() ? data.defaults.agent.trim() : null,
+    };
+    board.agents = Array.isArray(data.agents)
+      ? data.agents.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
+      : [];
     board.status = 'ready';
     board.error = null;
     refreshError = null;
@@ -883,16 +937,25 @@ function renderCard(card: KanbanCard): HTMLElement {
     parts.push(h('p', { class: 'card-error-text', text: attempt.error }));
   }
 
-  const modelText = card.model ? `${card.model.providerID}/${card.model.modelID}` : 'OpenChamber default';
-  const agentText = card.agent ?? 'OpenChamber default';
+  const modelText = previewModelLabel(card.model, card.variant);
+  const fullModelText = modelLabel(card.model, card.variant);
+  const agentText = agentLabel(card.agent);
+  const modelOverridden = Boolean(card.model || card.variant);
   parts.push(
     h(
       'dl',
       { class: 'card-meta' },
       h('dt', { text: 'Model:' }),
-      h('dd', { class: card.model ? 'is-override' : '', text: modelText, title: modelText }),
+      h('dd', {
+        class: modelOverridden ? 'is-override' : '',
+        text: modelText,
+        title: modelOverridden ? fullModelText : `OpenChamber default: ${fullModelText}`,
+      }),
       h('dt', { text: 'Agent:' }),
-      h('dd', { text: agentText, title: agentText }),
+      h('dd', {
+        text: agentText,
+        title: card.agent ? agentText : `OpenChamber default: ${agentText}`,
+      }),
     ),
   );
 
@@ -1117,6 +1180,7 @@ type EditorErrors = {
   prompt?: string;
   project?: string;
   model?: string;
+  variant?: string;
   agent?: string;
   form?: string;
 };
@@ -1132,12 +1196,14 @@ type EditorState = {
     projectId: string;
     projectLabel: string;
     model: ModelRef | null;
+    variant: string | null;
     agent: string | null;
   };
   title: string;
   prompt: string;
   project: ProjectScope;
   model: ModelRef | null;
+  variant: string | null;
   agent: string;
   errors: EditorErrors;
   conflict: boolean;
@@ -1155,7 +1221,8 @@ type EditorView = {
   chooseModelBtn: HTMLButtonElement | null;
   useDefaultBtn: HTMLButtonElement | null;
   modelHelp: HTMLParagraphElement | null;
-  agentInput: HTMLInputElement | null;
+  variantSelect: HTMLSelectElement | null;
+  agentSelect: HTMLSelectElement | null;
   fieldWraps: Map<string, HTMLElement>;
   errorEls: Map<string, HTMLParagraphElement>;
   formError: HTMLDivElement;
@@ -1179,6 +1246,11 @@ function normalizeAgent(value: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function normalizeVariant(value: string | null): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed.length > 0 ? trimmed : null;
+}
+
 function modelRefsEqual(left: ModelRef | null, right: ModelRef | null): boolean {
   return (left?.providerID ?? null) === (right?.providerID ?? null) && (left?.modelID ?? null) === (right?.modelID ?? null);
 }
@@ -1188,6 +1260,38 @@ function scopeForSelectId(id: string): ProjectScope | null {
   if (choice) return scopeForChoice(choice);
   if (editor && editor.project.id === id) return { ...editor.project };
   return null;
+}
+
+function fillVariantSelect(select: HTMLSelectElement, selected: string | null, disabled: boolean): void {
+  if (select.options.length === 0) {
+    const defaultOption = board.defaults.variant ? `Default (${board.defaults.variant})` : 'Default';
+    select.append(h('option', { value: '', text: defaultOption }));
+    for (const option of VARIANT_OPTIONS) {
+      select.append(h('option', { value: option, text: option }));
+    }
+  }
+  const wanted = selected ?? '';
+  if (wanted && !Array.from(select.options).some((option) => option.value === wanted)) {
+    select.append(h('option', { value: wanted, text: wanted }));
+  }
+  select.value = wanted;
+  select.disabled = disabled;
+}
+
+function fillAgentSelect(select: HTMLSelectElement, selected: string | null, disabled: boolean): void {
+  if (select.options.length === 0) {
+    const defaultOption = board.defaults.agent ? `Default (${board.defaults.agent})` : 'Default';
+    select.append(h('option', { value: '', text: defaultOption }));
+    for (const agent of board.agents) {
+      select.append(h('option', { value: agent, text: agent }));
+    }
+  }
+  const wanted = selected?.trim() ?? '';
+  if (wanted && !Array.from(select.options).some((option) => option.value === wanted)) {
+    select.append(h('option', { value: wanted, text: wanted }));
+  }
+  select.value = wanted;
+  select.disabled = disabled;
 }
 
 function fillProjectSelect(select: HTMLSelectElement, selected: ProjectScope, disabled: boolean): void {
@@ -1216,6 +1320,7 @@ function openNewCardEditor(): void {
     projectId: project.id,
     projectLabel: project.label,
     model: null,
+    variant: null,
     agent: null,
   };
   editor = {
@@ -1228,6 +1333,7 @@ function openNewCardEditor(): void {
     prompt: '',
     project,
     model: null,
+    variant: null,
     agent: '',
     errors: {},
     conflict: false,
@@ -1253,12 +1359,14 @@ function openEditorForEdit(cardId: string): void {
       projectId: project.id,
       projectLabel: project.label,
       model: card.model ? { ...card.model } : null,
+      variant: card.variant,
       agent: card.agent,
     },
     title: card.title,
     prompt: card.prompt,
     project,
     model: card.model ? { ...card.model } : null,
+    variant: card.variant,
     agent: card.agent ?? '',
     errors: {},
     conflict: false,
@@ -1285,7 +1393,7 @@ function openEditorOverlay(): void {
   const titleEditable = e.column !== 'done';
   const promptEditable = e.column === 'draft';
   const projectEditable = e.column === 'draft' || e.column === 'ready';
-  const readyControls = e.column === 'ready';
+  const modelAgentEditable = e.column === 'draft' || e.column === 'ready';
 
   const fieldWraps = new Map<string, HTMLElement>();
   const errorEls = new Map<string, HTMLParagraphElement>();
@@ -1400,11 +1508,12 @@ function openEditorOverlay(): void {
   let chooseModelBtn: HTMLButtonElement | null = null;
   let useDefaultBtn: HTMLButtonElement | null = null;
   let modelHelp: HTMLParagraphElement | null = null;
-  let agentInput: HTMLInputElement | null = null;
+  let variantSelect: HTMLSelectElement | null = null;
+  let agentSelect: HTMLSelectElement | null = null;
 
   const controls: HTMLElement[] = [titleField, promptField, projectField];
 
-  if (readyControls) {
+  if (modelAgentEditable) {
     modelValue = h('span', { class: 'model-value' });
     chooseModelBtn = h(
       'button',
@@ -1442,50 +1551,54 @@ function openEditorOverlay(): void {
       ),
     );
 
-    agentInput = h('input', {
-      class: 'text-input',
-      id: 'kb-agent',
-      type: 'text',
-      placeholder: 'OpenChamber default',
-      maxLength: AGENT_MAX,
-      autocomplete: 'off',
-      spellcheck: false,
-      onInput: (event) => {
+    variantSelect = h('select', {
+      class: 'select-input',
+      id: 'kb-variant',
+      onChange: (event) => {
         if (!editor) return;
-        editor.agent = (event.target as HTMLInputElement).value;
-        clearEditorFieldError('agent');
-      },
-      onKeyDown: (event) => {
-        if (event.key === 'Enter' && !event.isComposing && editor && !editor.saving) {
-          event.preventDefault();
-          void submitEditor();
-        }
+        editor.variant = normalizeVariant((event.target as HTMLSelectElement).value);
+        clearEditorFieldError('variant');
+        syncEditorDom();
       },
     });
-    agentInput.value = e.agent;
+    fillVariantSelect(variantSelect, e.variant, false);
+    const variantField = registerField(
+      'variant',
+      h(
+        'div',
+        { class: 'field' },
+        h('label', { class: 'field-label', htmlFor: 'kb-variant', text: 'Thinking' }),
+        variantSelect,
+        makeError('variant'),
+        h('p', { class: 'field-help', text: `Overrides OpenChamber's default thinking level (${defaultVariantText()}).` }),
+      ),
+    );
+
+    agentSelect = h('select', {
+      class: 'select-input',
+      id: 'kb-agent',
+      onChange: (event) => {
+        if (!editor) return;
+        editor.agent = (event.target as HTMLSelectElement).value;
+        clearEditorFieldError('agent');
+      },
+    });
+    fillAgentSelect(agentSelect, e.agent, false);
     const agentField = registerField(
       'agent',
       h(
         'div',
         { class: 'field' },
         h('label', { class: 'field-label', htmlFor: 'kb-agent', text: 'Agent' }),
-        agentInput,
+        agentSelect,
         makeError('agent'),
-        h('p', { class: 'field-help', text: "Leave blank for OpenChamber's default agent. Up to 80 characters." }),
+        h('p', { class: 'field-help', text: `Agents come from OpenChamber. Default (${defaultAgentText()}) leaves the choice to OpenChamber.` }),
       ),
     );
-    controls.push(modelField, agentField);
+    controls.push(modelField, variantField, agentField);
   } else {
-    const modelText = e.model ? `${e.model.providerID}/${e.model.modelID}` : 'OpenChamber default';
-    const agentText = e.agent.trim() ? e.agent.trim() : 'OpenChamber default';
-    let note: string;
-    if (e.column === 'draft') {
-      note = e.model || e.agent.trim()
-        ? 'These overrides are kept from Ready and can be changed when the card is Ready again.'
-        : 'Model and agent overrides are available once the card is Ready.';
-    } else {
-      note = 'Model, agent, and project are locked once work starts.';
-    }
+    const modelText = modelLabel(e.model, e.variant);
+    const agentText = agentLabel(e.agent);
     controls.push(
       h(
         'div',
@@ -1494,7 +1607,7 @@ function openEditorOverlay(): void {
           'div',
           { class: 'defaults-line' },
           h('span', { class: 'defaults-key', text: 'Model:' }),
-          h('span', { class: `defaults-val${e.model ? ' is-override' : ''}`, text: modelText }),
+          h('span', { class: `defaults-val${e.model || e.variant ? ' is-override' : ''}`, text: modelText }),
         ),
         h(
           'div',
@@ -1502,7 +1615,7 @@ function openEditorOverlay(): void {
           h('span', { class: 'defaults-key', text: 'Agent:' }),
           h('span', { class: 'defaults-val', text: agentText }),
         ),
-        h('p', { class: 'defaults-note', text: note }),
+        h('p', { class: 'defaults-note', text: 'Model, thinking, agent, and project are locked once work starts.' }),
       ),
     );
   }
@@ -1528,12 +1641,12 @@ function openEditorOverlay(): void {
   const subtitle = e.mode === 'create'
     ? 'Capture a prompt idea in Draft. Creating a card moves nothing.'
     : e.column === 'draft'
-      ? 'Draft: title, prompt, and project are editable. Saving does not move the card.'
+      ? 'Draft: title, prompt, project, model, thinking, and agent are editable. Saving does not move the card.'
       : e.column === 'ready'
-        ? 'Ready: title, project, model, and agent can still change. The prompt is locked.'
+        ? 'Ready: title, project, model, thinking, and agent can still change. The prompt is locked.'
         : e.column === 'done'
           ? 'Done: this card is read-only. Delete removes the card, not its session.'
-          : 'Only the title can be edited here. Prompt, project, model, and agent are locked.';
+          : 'Only the title can be edited here. Prompt, project, model, thinking, and agent are locked.';
 
   const closeBtn = h(
     'button',
@@ -1719,7 +1832,8 @@ function openEditorOverlay(): void {
     chooseModelBtn,
     useDefaultBtn,
     modelHelp,
-    agentInput,
+    variantSelect,
+    agentSelect,
     fieldWraps,
     errorEls,
     formError,
@@ -1779,7 +1893,7 @@ function clearEditorFieldError(field: keyof EditorErrors): void {
 function refreshEditorErrors(): void {
   if (!editor || !editorView) return;
   const view = editorView;
-  for (const field of ['title', 'prompt', 'project', 'model', 'agent'] as const) {
+  for (const field of ['title', 'prompt', 'project', 'model', 'variant', 'agent'] as const) {
     let message = editor.errors[field];
     if (field === 'project' && message === undefined && isProjectUnavailable(editor.project.id)) {
       message = 'This project is no longer available. Choose another project.';
@@ -1794,9 +1908,11 @@ function refreshEditorErrors(): void {
         ? view.promptInput
         : field === 'project'
           ? view.projectSelect
-          : field === 'agent'
-            ? view.agentInput
-            : null;
+          : field === 'variant'
+            ? view.variantSelect
+            : field === 'agent'
+              ? view.agentSelect
+              : null;
     if (control) control.setAttribute('aria-invalid', message ? 'true' : 'false');
   }
   const formMessage = editor.errors.form ?? '';
@@ -1813,7 +1929,7 @@ function syncEditorDom(): void {
   const titleEditable = e.column !== 'done';
   const promptEditable = e.column === 'draft';
   const projectEditable = e.column === 'draft' || e.column === 'ready';
-  const readyControls = e.column === 'ready';
+  const modelAgentEditable = e.column === 'draft' || e.column === 'ready';
 
   if (view.titleInput.value !== e.title) view.titleInput.value = e.title;
   view.titleInput.disabled = busy || !titleEditable;
@@ -1822,12 +1938,13 @@ function syncEditorDom(): void {
 
   fillProjectSelect(view.projectSelect, e.project, busy || !projectEditable);
 
-  if (readyControls) {
+  if (modelAgentEditable) {
     const pickerAvailable = hostReady?.features?.modelPicker === true;
     if (view.modelValue) {
-      view.modelValue.textContent = e.model ? `${e.model.providerID}/${e.model.modelID}` : 'OpenChamber default';
-      view.modelValue.classList.toggle('is-override', Boolean(e.model));
-      view.modelValue.title = e.model ? `${e.model.providerID}/${e.model.modelID}` : 'OpenChamber default';
+      const combined = modelLabel(e.model, e.variant);
+      view.modelValue.textContent = combined;
+      view.modelValue.classList.toggle('is-override', Boolean(e.model || e.variant));
+      view.modelValue.title = e.model || e.variant ? combined : `OpenChamber default: ${combined}`;
     }
     if (view.chooseModelBtn) {
       view.chooseModelBtn.disabled = busy || e.pickingModel || !pickerAvailable;
@@ -1839,15 +1956,20 @@ function syncEditorDom(): void {
         view.chooseModelBtn.append(h('span', { text: 'Choose model' }));
       }
     }
-    if (view.useDefaultBtn) view.useDefaultBtn.disabled = busy || e.pickingModel || e.model === null;
+    if (view.useDefaultBtn) {
+      view.useDefaultBtn.disabled = busy || e.pickingModel || e.model === null;
+      view.useDefaultBtn.title = `Use OpenChamber's default (${defaultModelText()})`;
+    }
     if (view.modelHelp) {
       view.modelHelp.textContent = pickerAvailable
-        ? "OpenChamber's picker lists models for the currently open project. Unset means OpenChamber's default."
-        : "The model picker isn't available in this OpenChamber version. OpenChamber's default will be used.";
+        ? `OpenChamber's picker lists models for the currently open project. Unset uses the OpenChamber default (${defaultModelText()}).`
+        : `The model picker isn't available in this OpenChamber version. OpenChamber's default (${defaultModelText()}) will be used.`;
     }
-    if (view.agentInput) {
-      if (view.agentInput.value !== e.agent) view.agentInput.value = e.agent;
-      view.agentInput.disabled = busy;
+    if (view.variantSelect) {
+      fillVariantSelect(view.variantSelect, e.variant, busy);
+    }
+    if (view.agentSelect) {
+      fillAgentSelect(view.agentSelect, e.agent, busy);
     }
   }
 
@@ -1912,7 +2034,7 @@ function validateEditor(e: EditorState): EditorErrors {
   if ((e.mode === 'create' || e.column === 'draft' || e.column === 'ready') && isProjectUnavailable(e.project.id)) {
     errors.project = 'This project is no longer available. Choose another project.';
   }
-  if (e.column === 'ready') {
+  if (e.column === 'draft' || e.column === 'ready') {
     if (e.agent.trim().length > AGENT_MAX) errors.agent = `Agent must be at most ${AGENT_MAX} characters.`;
   }
   return errors;
@@ -1923,7 +2045,8 @@ function syncEditorFieldsFromState(): void {
   const view = editorView;
   view.titleInput.value = editor.title;
   view.promptInput.value = editor.prompt;
-  if (view.agentInput) view.agentInput.value = editor.agent;
+  if (view.variantSelect) fillVariantSelect(view.variantSelect, editor.variant, false);
+  if (view.agentSelect) fillAgentSelect(view.agentSelect, editor.agent, false);
   syncEditorDom();
 }
 
@@ -1952,20 +2075,22 @@ async function reloadEditorLatest(): Promise<void> {
       projectId: project.id,
       projectLabel: project.label,
       model: card.model ? { ...card.model } : null,
+      variant: card.variant,
       agent: card.agent,
     },
     title: card.title,
     prompt: card.prompt,
     project,
     model: card.model ? { ...card.model } : null,
+    variant: card.variant,
     agent: card.agent ?? '',
     errors: {},
     conflict: false,
     saving: false,
     pickingModel: false,
   };
-  // The dialog layout depends on the column (Ready controls vs locked fields),
-  // so rebuild it when the column changed; otherwise refresh values in place.
+  // The dialog layout depends on the column (editable model/agent vs locked
+  // fields), so rebuild it when the column changed; otherwise refresh values in place.
   if (previousColumn !== card.column) {
     openEditorOverlay();
   } else {
@@ -1994,6 +2119,9 @@ async function submitEditor(): Promise<void> {
         title: e.title,
         prompt: e.prompt,
         project: { id: e.project.id, label: e.project.label },
+        model: e.model ? { providerID: e.model.providerID, modelID: e.model.modelID } : null,
+        variant: normalizeVariant(e.variant),
+        agent: normalizeAgent(e.agent),
       });
       closeEditorOverlay(false);
       await reloadState();
@@ -2014,10 +2142,13 @@ async function submitEditor(): Promise<void> {
   if ((e.column === 'draft' || e.column === 'ready') && (e.project.id !== e.original.projectId || e.project.label !== e.original.projectLabel)) {
     changes.project = { id: e.project.id, label: e.project.label };
   }
-  if (e.column === 'ready' && !modelRefsEqual(e.model, e.original.model)) {
+  if ((e.column === 'draft' || e.column === 'ready') && !modelRefsEqual(e.model, e.original.model)) {
     changes.model = e.model ? { providerID: e.model.providerID, modelID: e.model.modelID } : null;
   }
-  if (e.column === 'ready' && normalizeAgent(e.agent) !== normalizeAgent(e.original.agent ?? '')) {
+  if ((e.column === 'draft' || e.column === 'ready') && normalizeVariant(e.variant) !== normalizeVariant(e.original.variant)) {
+    changes.variant = normalizeVariant(e.variant);
+  }
+  if ((e.column === 'draft' || e.column === 'ready') && normalizeAgent(e.agent) !== normalizeAgent(e.original.agent ?? '')) {
     changes.agent = normalizeAgent(e.agent);
   }
 

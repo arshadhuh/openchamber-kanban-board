@@ -316,6 +316,7 @@ var CHATS_SCOPE = { id: CHATS_SCOPE_ID, label: CHATS_SCOPE_LABEL };
 var TITLE_MAX = 200;
 var PROMPT_MAX = 64000;
 var AGENT_MAX = 80;
+var VARIANT_MAX = 64;
 var PROJECT_ID_MAX = 256;
 var PROJECT_LABEL_MAX = 200;
 var MODEL_PROVIDER_MAX = 128;
@@ -396,6 +397,17 @@ function cleanAgent(value) {
   }
   return agent.length > 0 ? agent : null;
 }
+function cleanVariant(value) {
+  if (value === null || value === undefined)
+    return null;
+  if (typeof value !== "string")
+    throw new KanbanError("VALIDATION", "Thinking level must be text.", 400);
+  const variant = value.trim();
+  if (variant.length > VARIANT_MAX) {
+    throw new KanbanError("VALIDATION", `Thinking level must be at most ${VARIANT_MAX} characters.`, 400);
+  }
+  return variant.length > 0 ? variant : null;
+}
 function cleanModel(value) {
   if (value === null || value === undefined)
     return null;
@@ -466,18 +478,22 @@ function touch(card, now) {
 function createCard(state, input, ctx) {
   if (!isRecord(input))
     throw new KanbanError("VALIDATION", "Card data must be a JSON object.", 400);
-  assertAllowedKeys(input, ["title", "prompt", "project"], "card");
+  assertAllowedKeys(input, ["title", "prompt", "project", "model", "variant", "agent"], "card");
   const title = input.title === undefined ? "" : cleanTitle(input.title);
   const prompt = input.prompt === undefined ? "" : cleanPrompt(input.prompt);
   const project = input.project === undefined ? cleanProject(state.lastUsedProject ?? CHATS_SCOPE) : cleanProject(input.project);
+  const model = cleanModel(input.model);
+  const variant = cleanVariant(input.variant);
+  const agent = cleanAgent(input.agent);
   const card = {
     id: ctx.id,
     title,
     prompt,
     column: "draft",
     project,
-    model: null,
-    agent: null,
+    model,
+    variant,
+    agent,
     linkedSessionId: null,
     linkedDirectory: null,
     linkedAt: null,
@@ -538,8 +554,8 @@ function applyCardPatch(state, cardId, patch, expectedRevision, now) {
     }
   }
   if (hasOwn(patch, "model")) {
-    if (card.column !== "ready") {
-      throw new KanbanError("CARD_LOCKED", "The model can only be changed in Ready.", 409);
+    if (card.column !== "draft" && card.column !== "ready") {
+      throw new KanbanError("CARD_LOCKED", "The model can only be changed in Draft or Ready.", 409);
     }
     const model = cleanModel(patch.model);
     if ((model?.providerID ?? null) !== (card.model?.providerID ?? null) || (model?.modelID ?? null) !== (card.model?.modelID ?? null)) {
@@ -548,12 +564,22 @@ function applyCardPatch(state, cardId, patch, expectedRevision, now) {
     }
   }
   if (hasOwn(patch, "agent")) {
-    if (card.column !== "ready") {
-      throw new KanbanError("CARD_LOCKED", "The agent can only be changed in Ready.", 409);
+    if (card.column !== "draft" && card.column !== "ready") {
+      throw new KanbanError("CARD_LOCKED", "The agent can only be changed in Draft or Ready.", 409);
     }
     const agent = cleanAgent(patch.agent);
     if (agent !== card.agent) {
       card.agent = agent;
+      changed = true;
+    }
+  }
+  if (hasOwn(patch, "variant")) {
+    if (card.column !== "draft" && card.column !== "ready") {
+      throw new KanbanError("CARD_LOCKED", "The thinking level can only be changed in Draft or Ready.", 409);
+    }
+    const variant = cleanVariant(patch.variant);
+    if (variant !== card.variant) {
+      card.variant = variant;
       changed = true;
     }
   }
@@ -562,10 +588,10 @@ function applyCardPatch(state, cardId, patch, expectedRevision, now) {
   return { card, changed };
 }
 function patchFromBody(input) {
-  assertAllowedKeys(input, ["expectedRevision", "title", "prompt", "project", "model", "agent"], "card update");
+  assertAllowedKeys(input, ["expectedRevision", "title", "prompt", "project", "model", "variant", "agent"], "card update");
   const expectedRevision = readExpectedRevision(input);
   const patch = {};
-  for (const key of ["title", "prompt", "project", "model", "agent"]) {
+  for (const key of ["title", "prompt", "project", "model", "variant", "agent"]) {
     if (hasOwn(input, key))
       patch[key] = input[key];
   }
@@ -618,6 +644,7 @@ function snapshotStartPayload(card, attemptId) {
     prompt: card.prompt,
     project: { ...card.project },
     model: card.model ? { ...card.model } : null,
+    variant: card.variant,
     agent: card.agent
   };
 }
@@ -629,6 +656,8 @@ function hostStartInput(payload) {
   };
   if (payload.model)
     input.model = `${payload.model.providerID}/${payload.model.modelID}`;
+  if (payload.variant)
+    input.variant = payload.variant;
   if (payload.agent)
     input.agent = payload.agent;
   return input;
@@ -891,6 +920,16 @@ function storedAgent(value, name) {
     fail(`${name} is longer than ${AGENT_MAX} characters.`);
   return agent.length > 0 ? agent : null;
 }
+function storedVariant(value, name) {
+  if (value === null || value === undefined)
+    return null;
+  if (typeof value !== "string")
+    fail(`${name} must be text or null.`);
+  const variant = value.trim();
+  if (variant.length > VARIANT_MAX)
+    fail(`${name} is longer than ${VARIANT_MAX} characters.`);
+  return variant.length > 0 ? variant : null;
+}
 function storedStartAttempt(value, name) {
   if (value === null || value === undefined)
     return null;
@@ -946,6 +985,7 @@ function storedCard(value, index) {
     fail(`${where}.prompt cannot be empty outside Draft.`);
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
+  const variant = storedVariant(value.variant, `${where}.variant`);
   const agent = storedAgent(value.agent, `${where}.agent`);
   const linkedSessionId = value.linkedSessionId ?? null;
   if (linkedSessionId !== null) {
@@ -1014,6 +1054,7 @@ function storedCard(value, index) {
     column: cardColumn,
     project,
     model,
+    variant,
     agent,
     linkedSessionId,
     linkedDirectory,
@@ -1046,6 +1087,144 @@ function parseStoredState(value) {
     cards.push(card);
   }
   return { schemaVersion: SCHEMA_VERSION, lastUsedProject, cards };
+}
+
+// src/service/agents.ts
+import { readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+var BUILT_IN_AGENTS = ["build", "plan"];
+var FALLBACK_AGENTS = ["ask", "build", "plan"];
+function openCodeConfigDir() {
+  return join(homedir(), ".config", "opencode");
+}
+function defaultAgentDirs() {
+  const config = openCodeConfigDir();
+  return [join(config, "agents"), join(config, "agent")];
+}
+function defaultOpenCodeConfigPath() {
+  return join(openCodeConfigDir(), "opencode.json");
+}
+function isSelectableAgentMarkdown(content) {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(content);
+  if (!match)
+    return true;
+  const frontmatter = match[1] ?? "";
+  if (/^\s*mode:\s*['"]?subagent['"]?\s*$/mi.test(frontmatter))
+    return false;
+  if (/^\s*(hidden|disable|disabled):\s*true\s*$/mi.test(frontmatter))
+    return false;
+  return true;
+}
+function parseInlineAgentNames(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return [];
+  const record = parsed;
+  const names = [];
+  for (const key of ["agent", "agents"]) {
+    const section = record[key];
+    if (!section || typeof section !== "object" || Array.isArray(section))
+      continue;
+    for (const [name, config] of Object.entries(section)) {
+      const trimmed = name.trim();
+      if (!trimmed)
+        continue;
+      if (config && typeof config === "object" && !Array.isArray(config)) {
+        const entry = config;
+        const mode = typeof entry.mode === "string" ? entry.mode.trim().toLowerCase() : "";
+        if (mode === "subagent")
+          continue;
+        if (entry.hidden === true || entry.disable === true || entry.disabled === true)
+          continue;
+      }
+      names.push(trimmed);
+    }
+  }
+  return names;
+}
+async function readOpenChamberAgents(dirs = defaultAgentDirs(), configPath = defaultOpenCodeConfigPath()) {
+  const names = new Set(BUILT_IN_AGENTS);
+  let readAnyDir = false;
+  for (const dir of dirs) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    readAnyDir = true;
+    for (const entry of entries) {
+      if (!entry.isFile())
+        continue;
+      const lower = entry.name.toLowerCase();
+      if (!lower.endsWith(".md"))
+        continue;
+      const name = entry.name.slice(0, -3).trim();
+      if (!name)
+        continue;
+      try {
+        const content = await readFile(join(dir, entry.name), "utf8");
+        if (!isSelectableAgentMarkdown(content))
+          continue;
+      } catch {
+        continue;
+      }
+      names.add(name);
+    }
+  }
+  try {
+    const text = await readFile(configPath, "utf8");
+    for (const name of parseInlineAgentNames(text))
+      names.add(name);
+  } catch {}
+  if (!readAnyDir && names.size === BUILT_IN_AGENTS.length) {
+    return [...FALLBACK_AGENTS];
+  }
+  return [...names].sort((left, right) => left.localeCompare(right));
+}
+
+// src/service/defaults.ts
+import { readFile as readFile2 } from "node:fs/promises";
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+var EMPTY_DEFAULTS = { model: null, variant: null, agent: null };
+function cleanDefault(value) {
+  if (typeof value !== "string")
+    return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+function parseOpenChamberSettings(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ...EMPTY_DEFAULTS };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return { ...EMPTY_DEFAULTS };
+  const record = parsed;
+  return {
+    model: cleanDefault(record.defaultModel),
+    variant: cleanDefault(record.defaultVariant),
+    agent: cleanDefault(record.defaultAgent)
+  };
+}
+function openChamberSettingsPath() {
+  return join2(homedir2(), ".config", "openchamber", "settings.json");
+}
+async function readOpenChamberDefaults(settingsPath = openChamberSettingsPath()) {
+  try {
+    return parseOpenChamberSettings(await readFile2(settingsPath, "utf8"));
+  } catch {
+    return { ...EMPTY_DEFAULTS };
+  }
 }
 
 // src/service/app.ts
@@ -1100,6 +1279,8 @@ class KanbanService {
   now;
   newId;
   log;
+  readDefaults;
+  readAgents;
   markedSessions = new Set;
   effects = new Set;
   effectChain = Promise.resolve();
@@ -1111,6 +1292,8 @@ class KanbanService {
     this.now = options.now ?? Date.now;
     this.newId = options.newId ?? randomUUID;
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
+    this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
+    this.readAgents = options.readAgents ?? readOpenChamberAgents;
   }
   async init() {
     const loaded = await this.store.load(this.now());
@@ -1130,6 +1313,12 @@ class KanbanService {
   }
   getState() {
     return { state: this.store.getState(), storageError: this.store.storageError };
+  }
+  getDefaults() {
+    return this.readDefaults();
+  }
+  getAgents() {
+    return this.readAgents();
   }
   newAttemptId() {
     return `att_${this.newId()}`;
@@ -1402,8 +1591,8 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 
 // src/service/store.ts
-import { mkdir, open, readFile, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, open, readFile as readFile3, rename, unlink } from "node:fs/promises";
+import { join as join3 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
     super(message);
@@ -1426,7 +1615,7 @@ class StateStore {
   tempCounter = 0;
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = join(dataDir, "state.json");
+    this.filePath = join3(dataDir, "state.json");
   }
   get storageError() {
     return this.storageProblem;
@@ -1437,7 +1626,7 @@ class StateStore {
   async load(now) {
     let raw;
     try {
-      raw = await readFile(this.filePath, "utf8");
+      raw = await readFile3(this.filePath, "utf8");
     } catch (error) {
       if (isNotFound(error)) {
         this.state = emptyState();
@@ -1499,7 +1688,7 @@ class StateStore {
 `;
     await mkdir(this.dataDir, { recursive: true });
     this.tempCounter += 1;
-    const tempPath = join(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
+    const tempPath = join3(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
     let handle = null;
     try {
       handle = await open(tempPath, "wx", 384);
@@ -1613,7 +1802,8 @@ async function handleRequest(req, res, options) {
     if (method !== "GET")
       return methodNotAllowed(res, ["GET"]);
     const snapshot = service.getState();
-    sendJson(res, 200, { ok: true, state: snapshot.state, storageError: snapshot.storageError });
+    const [defaults, agents] = await Promise.all([service.getDefaults(), service.getAgents()]);
+    sendJson(res, 200, { ok: true, state: snapshot.state, storageError: snapshot.storageError, defaults, agents });
     return;
   }
   if (path === "/cards") {

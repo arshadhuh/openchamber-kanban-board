@@ -38,10 +38,10 @@ There is no files, network, notifications, transcript or answer-answering permis
 
 ## Using the board
 
-- **New card** creates a Draft. A card can stay incomplete in Draft; **dragging it to Ready** requires a title, a non-empty prompt, and an available project chip. The prompt locks when the card enters Ready.
+- **New card** creates a Draft. A card can stay incomplete in Draft; **dragging it to Ready** requires a title, a non-empty prompt, and an available project chip. The prompt locks when the card enters Ready. Model and agent can be set when creating the card or while it is in Draft.
 - **Moving cards:** cards have no action buttons; drag a card onto another section instead. Manual moves are Draft → Ready, Ready → Draft, Review → Done, Ready → In Progress (starts work), and a failed/interrupted In Progress card back to Ready (clears the failed start). Clicking a card opens its editor modal instead of moving it.
 - **Project chip:** click it in Draft or Ready to pick Chats or an added project. New cards pre-fill the last project picked on a card; if that project is no longer available the board falls back to the currently open project, then Chats. Once work starts, the chip locks.
-- **Model and agent:** new cards show **Model: OpenChamber default** and **Agent: OpenChamber default**. In Ready, clicking the card opens the editor and its model/agent controls: **Choose model** opens OpenChamber's own picker, **Use default** clears the override, and the agent field takes a free-text name (blank means default, max 80 characters). Unset values are omitted when starting so OpenChamber applies its own defaults. Both freeze when work starts.
+- **Model, thinking, and agent:** cards show OpenChamber's configured defaults (`defaultModel`, `defaultVariant`, and `defaultAgent` from OpenChamber's settings) until overridden, with the thinking level merged into the model as `model / max`. On the card face the model is shortened to its last ID segment (for example `deepseek-v4.1-flash-1214 / max`); the card modal keeps the full `provider/model / thinking`. Clicking a Draft or Ready card opens the editor with its controls: **Choose model** opens OpenChamber's own picker, **Use default** clears the model override, **Thinking** picks `Default (max)`, `none`, `low`, `high`, or `max`, and the **Agent** dropdown lists OpenChamber's primary agents (built-in `build` and `plan` plus configured agents from `~/.config/opencode/agents` / `agent` and inline `agent` entries in `opencode.json`). **Default (build)** leaves the agent to OpenChamber. Unset values are omitted when starting so OpenChamber applies its own defaults. All three freeze when work starts.
 - **Start work:** drag a Ready card to In Progress. The card shows **Starting** while OpenChamber creates the session. The card's title stays editable until Done; everything else is frozen.
 - **Start failed:** the card stays In Progress with a **Start failed** badge and the error. Open its modal and use **Retry start**, which warns first because OpenChamber may already have created a session for the failed attempt that the card never learned about. Drag the card back to Ready instead to clear the failure and re-enable project, model, and agent edits; the prompt stays locked until the card moves back to Draft. Nothing retries automatically.
 - **Start interrupted:** if the service restarts while an attempt is unfinished, the card shows **Start interrupted** and waits for you. It is never resumed or retried automatically.
@@ -60,8 +60,8 @@ There is no files, network, notifications, transcript or answer-answering permis
 ## Decisions and limits
 
 - There is no extension-managed default model or agent and no "Save as default" control.
-- There is no API that lists agents, so the agent override is free text. An unknown agent makes start fail cleanly on the card.
-- The actual names of OpenChamber's default model/agent cannot be read; the UI labels them "OpenChamber default".
+- Agents are discovered from OpenChamber/OpenCode's config files (`~/.config/opencode/agents`, `~/.config/opencode/agent`, and inline `opencode.json` `agent`/`agents` entries); subagent-only, hidden, or disabled entries are skipped. Newly added agents appear in the dropdown after the board reloads `/state`. An unknown agent (for example one removed from config) still shows on cards that already reference it and makes start fail cleanly.
+- Default model/thinking/agent values are read from `~/.config/openchamber/settings.json` (`defaultModel` / `defaultVariant` / `defaultAgent`). If that file is unreadable or a key is unset, the UI falls back to "OpenChamber default" (or `default` for thinking).
 - OpenChamber's model picker follows the currently open project, not necessarily the card's chip. A model unavailable in the card's target project fails at start, and the card can return to Ready.
 - `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
 - Session events are at-most-once and are not replayed after downtime. Reconciliation restores current busy/idle/waiting state, but a failure that happened while OpenChamber was down can appear as Finished.
@@ -84,6 +84,7 @@ Per card:
 - `id`, `title`, `prompt`, `column` (`draft` | `ready` | `in-progress` | `review` | `done`)
 - `project`: `{ id, label }` (cached label; Chats id is `openchamber:chats`)
 - `model`: `{ providerID, modelID } | null`
+- `variant`: `string | null` (thinking level)
 - `agent`: `string | null`
 - `linkedSessionId`, `linkedDirectory`, `linkedAt`
 - `reviewReason`: `'needs-input' | 'finished' | 'failed' | null`
@@ -97,9 +98,9 @@ The service listens on `127.0.0.1:$OPENCHAMBER_SERVICE_PORT` and requires `Autho
 | Method & path | Body | Result |
 | --- | --- | --- |
 | `GET /health` | — | `200 { ok: true, storage: 'ok' \| 'error' }` |
-| `GET /state` | — | `200 { ok: true, state, storageError }` |
-| `POST /cards` | `{ title?, prompt?, project? }` | `201 { ok: true, card }` |
-| `PATCH /cards/:id` | `{ expectedRevision, title?, prompt?, project?, model?, agent? }` | `200 { ok: true, card }` |
+| `GET /state` | — | `200 { ok: true, state, storageError, defaults: { model, variant, agent }, agents: string[] }` |
+| `POST /cards` | `{ title?, prompt?, project?, model?, variant?, agent? }` | `201 { ok: true, card }` |
+| `PATCH /cards/:id` | `{ expectedRevision, title?, prompt?, project?, model?, variant?, agent? }` | `200 { ok: true, card }` |
 | `POST /cards/:id/transition` | `{ expectedRevision, to: 'ready' \| 'draft' \| 'done' }` | `200 { ok: true, card }` |
 | `POST /cards/:id/start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` — the host call runs after the reply |
 | `POST /cards/:id/retry-start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` |
@@ -112,7 +113,7 @@ Errors use `{ ok: false, code, error }` with `400` validation, `404` missing car
 
 The service also calls OpenChamber through `createServiceHost({ env })`:
 
-- `sessions.start({ projectId, title, prompt, model?, agent? })` — a background call while the card is Starting. `model` is `providerID/modelID` only when overridden; `agent` only when set. `projectId` is `openchamber:chats` for Chats.
+- `sessions.start({ projectId, title, prompt, model?, variant?, agent? })` — a background call while the card is Starting. `model` is `providerID/modelID` only when overridden; `variant` and `agent` only when set. `projectId` is `openchamber:chats` for Chats.
 - `sessions.status(sessionId)` — reconciliation only.
 - `setMark({ sessionId }, { icon: 'question-line', tone: 'warning', text: 'Needs input' } | null)`.
 - `emit('state-changed', { at })` — open panels reload `/state`.

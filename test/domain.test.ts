@@ -98,6 +98,7 @@ describe('Draft and create rules', () => {
     expect(first.title).toBe('First');
     expect(first.column).toBe('draft');
     expect(first.model).toBeNull();
+    expect(first.variant).toBeNull();
     expect(first.agent).toBeNull();
     expect(first.revision).toBe(1);
     expect(first.startAttempt).toBeNull();
@@ -107,6 +108,26 @@ describe('Draft and create rules', () => {
     const second = createCard(state, { title: 'Second' }, { now: NOW + 1, id: 'card_2' });
     expect(second.project).toEqual(DEMO_PROJECT);
     expect(state.cards.map((card) => card.id)).toEqual(['card_2', 'card_1']);
+  });
+
+  test('create accepts model, thinking, and agent overrides', () => {
+    const state = emptyState();
+    const card = createCard(
+      state,
+      {
+        title: 'With overrides',
+        model: { providerID: 'openrouter', modelID: 'vendor/model-x' },
+        variant: '  max  ',
+        agent: '  build  ',
+      },
+      { now: NOW, id: 'card_1' },
+    );
+    expect(card.model).toEqual({ providerID: 'openrouter', modelID: 'vendor/model-x' });
+    expect(card.variant).toBe('max');
+    expect(card.agent).toBe('build');
+    expectCode(() => createCard(state, { agent: 'x'.repeat(81) }, { now: NOW + 1, id: 'card_2' }), 'VALIDATION');
+    expectCode(() => createCard(state, { variant: 'v'.repeat(65) }, { now: NOW + 1, id: 'card_2' }), 'VALIDATION');
+    expect(state.cards).toHaveLength(1);
   });
 
   test('Draft may start incomplete, but an untitled/empty-prompt card cannot move to Ready', () => {
@@ -142,18 +163,30 @@ describe('Draft and create rules', () => {
 });
 
 describe('Field locks and editing rules', () => {
-  test('Draft: title, prompt, project editable; model/agent locked until Ready', () => {
+  test('Draft: title, prompt, project, model, thinking, and agent editable', () => {
     const { state, card } = makeDraft();
     applyCardPatch(state, 'card_1', { title: 'New title', prompt: 'New prompt', project: { id: 'path_other', label: 'Other' } }, card.revision, NOW + 1);
     expect(state.cards[0]!.title).toBe('New title');
     expect(state.cards[0]!.prompt).toBe('New prompt');
     expect(state.cards[0]!.project).toEqual({ id: 'path_other', label: 'Other' });
     expect(state.lastUsedProject).toEqual({ id: 'path_other', label: 'Other' });
-    expectCode(() => applyCardPatch(state, 'card_1', { model: { providerID: 'p', modelID: 'm' } }, state.cards[0]!.revision, NOW + 2), 'CARD_LOCKED');
-    expectCode(() => applyCardPatch(state, 'card_1', { agent: 'build' }, state.cards[0]!.revision, NOW + 2), 'CARD_LOCKED');
+    let current = state.cards[0]!;
+    applyCardPatch(state, 'card_1', { model: { providerID: 'p', modelID: 'm' } }, current.revision, NOW + 2);
+    current = state.cards[0]!;
+    expect(current.model).toEqual({ providerID: 'p', modelID: 'm' });
+    applyCardPatch(state, 'card_1', { variant: '  high  ' }, current.revision, NOW + 3);
+    current = state.cards[0]!;
+    expect(current.variant).toBe('high');
+    applyCardPatch(state, 'card_1', { agent: '  build  ' }, current.revision, NOW + 4);
+    current = state.cards[0]!;
+    expect(current.agent).toBe('build');
+    applyCardPatch(state, 'card_1', { model: null, variant: '', agent: '' }, current.revision, NOW + 5);
+    expect(state.cards[0]!.model).toBeNull();
+    expect(state.cards[0]!.variant).toBeNull();
+    expect(state.cards[0]!.agent).toBeNull();
   });
 
-  test('Ready locks the prompt but keeps title, project, model, agent editable', () => {
+  test('Ready locks the prompt but keeps title, project, model, thinking, agent editable', () => {
     const { state, card } = makeReady();
     expect(card.column).toBe('ready');
     const promptError = expectCode(() => applyCardPatch(state, 'card_1', { prompt: 'Changed' }, card.revision, NOW + 2), 'CARD_LOCKED');
@@ -165,26 +198,31 @@ describe('Field locks and editing rules', () => {
     current = state.cards[0]!;
     applyCardPatch(state, 'card_1', { model: { providerID: 'opencode-go', modelID: 'model-x' } }, current.revision, NOW + 5);
     current = state.cards[0]!;
-    applyCardPatch(state, 'card_1', { agent: '  build  ' }, current.revision, NOW + 6);
+    applyCardPatch(state, 'card_1', { variant: '  max  ' }, current.revision, NOW + 6);
+    current = state.cards[0]!;
+    applyCardPatch(state, 'card_1', { agent: '  build  ' }, current.revision, NOW + 7);
     current = state.cards[0]!;
     expect(current).toMatchObject({
       title: 'Renamed',
       prompt: 'Do the thing',
       project: { id: 'path_other', label: 'Other' },
       model: { providerID: 'opencode-go', modelID: 'model-x' },
+      variant: 'max',
       agent: 'build',
     });
 
-    applyCardPatch(state, 'card_1', { model: null, agent: '' }, current.revision, NOW + 7);
+    applyCardPatch(state, 'card_1', { model: null, variant: null, agent: '' }, current.revision, NOW + 8);
     current = state.cards[0]!;
     expect(current.model).toBeNull();
+    expect(current.variant).toBeNull();
     expect(current.agent).toBeNull();
 
-    expectCode(() => applyCardPatch(state, 'card_1', { title: '   ' }, current.revision, NOW + 8), 'VALIDATION');
-    expectCode(() => applyCardPatch(state, 'card_1', { agent: 'x'.repeat(81) }, current.revision, NOW + 8), 'VALIDATION');
+    expectCode(() => applyCardPatch(state, 'card_1', { title: '   ' }, current.revision, NOW + 9), 'VALIDATION');
+    expectCode(() => applyCardPatch(state, 'card_1', { agent: 'x'.repeat(81) }, current.revision, NOW + 9), 'VALIDATION');
+    expectCode(() => applyCardPatch(state, 'card_1', { variant: 'v'.repeat(65) }, current.revision, NOW + 9), 'VALIDATION');
   });
 
-  test('In Progress and Review freeze prompt, project, model, and agent; title stays editable', () => {
+  test('In Progress and Review freeze prompt, project, model, thinking, and agent; title stays editable', () => {
     for (const setup of [makeLinked, makeReview]) {
       const { state, card } = setup();
       const column = card.column;
@@ -192,6 +230,7 @@ describe('Field locks and editing rules', () => {
         { prompt: 'changed' },
         { project: { id: 'path_other', label: 'Other' } },
         { model: { providerID: 'p', modelID: 'm' } },
+        { variant: 'max' },
         { agent: 'build' },
       ]) {
         expectCode(() => applyCardPatch(state, 'card_1', patch, card.revision, NOW + 20), 'CARD_LOCKED');
@@ -230,7 +269,7 @@ describe('Field locks and editing rules', () => {
     expect(done.column).toBe('done');
     expect(done.doneAt).toBe(NOW + 30);
     expect(done.reviewReason).toBeNull();
-    for (const patch of [{ title: 'x' }, { prompt: 'x' }, { project: DEMO_PROJECT }, { model: null }, { agent: 'build' }]) {
+    for (const patch of [{ title: 'x' }, { prompt: 'x' }, { project: DEMO_PROJECT }, { model: null }, { variant: 'max' }, { agent: 'build' }]) {
       expectCode(() => applyCardPatch(state, 'card_1', patch, done.revision, NOW + 31), 'CARD_LOCKED');
     }
     deleteCard(state, 'card_1', done.revision);
@@ -418,7 +457,7 @@ describe('Start attempts, failures, and return to Ready', () => {
     expect(state.cards.find((entry) => entry.id === 'card_1')!.column).toBe('ready');
   });
 
-  test('host start input omits unset model and agent and formats overrides', () => {
+  test('host start input omits unset model, thinking, and agent and formats overrides', () => {
     const { state, card } = makeReady();
     const simple = beginStart(state, 'card_1', card.revision, NOW + 2, 'att_simple');
     const defaultInput = hostStartInput(simple.start);
@@ -428,18 +467,26 @@ describe('Start attempts, failures, and return to Ready', () => {
       prompt: 'Do the thing',
     });
     expect('model' in defaultInput).toBe(false);
+    expect('variant' in defaultInput).toBe(false);
     expect('agent' in defaultInput).toBe(false);
 
     const state2 = emptyState();
     createCard(state2, { title: 'Chats task', prompt: 'Prompt', project: { id: CHATS_SCOPE_ID, label: 'Chats' } }, { now: NOW, id: 'c2' });
     applyTransition(state2, 'c2', 'ready', 1, NOW + 1);
-    applyCardPatch(state2, 'c2', { model: { providerID: 'openrouter', modelID: 'vendor/model-x' }, agent: 'build' }, 2, NOW + 2);
+    applyCardPatch(
+      state2,
+      'c2',
+      { model: { providerID: 'openrouter', modelID: 'vendor/model-x' }, variant: 'max', agent: 'build' },
+      2,
+      NOW + 2,
+    );
     const started = beginStart(state2, 'c2', 3, NOW + 3, 'att_2');
     expect(hostStartInput(started.start)).toEqual({
       projectId: CHATS_SCOPE_ID,
       title: 'Chats task',
       prompt: 'Prompt',
       model: 'openrouter/vendor/model-x',
+      variant: 'max',
       agent: 'build',
     });
   });

@@ -122,7 +122,8 @@ async function handleRequest(
   if (path === '/state') {
     if (method !== 'GET') return methodNotAllowed(res, ['GET']);
     const snapshot = service.getState();
-    sendJson(res, 200, { ok: true, state: snapshot.state, storageError: snapshot.storageError });
+    const [defaults, agents] = await Promise.all([service.getDefaults(), service.getAgents()]);
+    sendJson(res, 200, { ok: true, state: snapshot.state, storageError: snapshot.storageError, defaults, agents });
     return;
   }
 
