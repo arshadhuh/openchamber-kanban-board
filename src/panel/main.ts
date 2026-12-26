@@ -115,9 +115,25 @@ function variantLabel(variant: string | null): string {
   return trimmed || defaultVariantText();
 }
 
+function modelBaseLabel(model: ModelRef | null): string {
+  return model ? `${model.providerID}/${model.modelID}` : defaultModelText();
+}
+
 function modelLabel(model: ModelRef | null, variant: string | null): string {
-  const base = model ? `${model.providerID}/${model.modelID}` : defaultModelText();
-  return `${base} / ${variantLabel(variant)}`;
+  return `${modelBaseLabel(model)} / ${variantLabel(variant)}`;
+}
+
+function renderModelValue(element: HTMLElement, text: string): void {
+  clear(element);
+  const slash = text.indexOf('/');
+  if (slash > 0 && slash < text.length - 1) {
+    element.append(
+      h('span', { class: 'model-provider', text: text.slice(0, slash + 1) }),
+      h('span', { class: 'model-name', text: text.slice(slash + 1) }),
+    );
+  } else {
+    element.textContent = text;
+  }
 }
 
 function previewModelLabel(model: ModelRef | null, variant: string | null): string {
@@ -130,6 +146,11 @@ function previewModelLabel(model: ModelRef | null, variant: string | null): stri
 function agentLabel(agent: string | null): string {
   const trimmed = agent?.trim() ?? '';
   return trimmed || defaultAgentText();
+}
+
+function agentCellLabel(agent: string | null): string {
+  const trimmed = agent?.trim() ?? '';
+  return trimmed || board.defaults.agent || 'default';
 }
 
 let refreshError: string | null = null;
@@ -1540,11 +1561,20 @@ type EditorView = {
   attachInput: HTMLInputElement | null;
   attachmentsSignature: string;
   projectSelect: HTMLSelectElement;
+  projectName: HTMLSpanElement;
   modelValue: HTMLElement | null;
-  chooseModelBtn: HTMLButtonElement | null;
-  useDefaultBtn: HTMLButtonElement | null;
+  modelBadge: HTMLSpanElement | null;
+  modelChevron: HTMLSpanElement | null;
+  modelTriggerBtn: HTMLButtonElement | null;
+  modelResetBtn: HTMLButtonElement | null;
   variantSelect: HTMLSelectElement | null;
+  variantValue: HTMLSpanElement | null;
+  variantBadge: HTMLSpanElement | null;
   agentSelect: HTMLSelectElement | null;
+  agentValue: HTMLSpanElement | null;
+  agentBadge: HTMLSpanElement | null;
+  saveState: HTMLSpanElement | null;
+  saveStateText: HTMLSpanElement | null;
   fieldWraps: Map<string, HTMLElement>;
   errorEls: Map<string, HTMLParagraphElement>;
   formError: HTMLDivElement;
@@ -2345,7 +2375,7 @@ function openEditorOverlay(): void {
 
   // Prompt
   const promptInput = h('textarea', {
-    class: 'textarea-input',
+    class: 'textarea-input prompt-textarea',
     id: 'kb-prompt',
     rows: 7,
     maxLength: PROMPT_MAX,
@@ -2371,7 +2401,7 @@ function openEditorOverlay(): void {
   const promptHelp = lockedPromptText
     ? h(
         'p',
-        { class: 'field-help' },
+        { class: 'field-help prompt-lock-help' },
         icon('lock', 11),
         h('span', { text: lockedPromptText }),
       )
@@ -2379,21 +2409,8 @@ function openEditorOverlay(): void {
   const attachmentsList = hidePrompt
     ? null
     : h('div', { class: 'attachment-list', role: 'list', 'aria-label': 'Attachments', hidden: true });
-  const promptField = registerField(
-    'prompt',
-    h(
-      'div',
-      { class: 'field' },
-      h('label', { class: 'field-label', htmlFor: 'kb-prompt', text: 'Prompt' }),
-      promptInput,
-      attachmentsList,
-      makeError('prompt'),
-      makeError('attachments'),
-      promptHelp,
-    ),
-  );
 
-  // Attach and Dictate sit below the prompt when the prompt can receive input.
+  // Attach and Dictate live in the prompt composer footer when the prompt can receive input.
   let attachBtn: HTMLButtonElement | null = null;
   let attachInput: HTMLInputElement | null = null;
   let dictationBtn: HTMLButtonElement | null = null;
@@ -2439,64 +2456,137 @@ function openEditorOverlay(): void {
       h('span', { text: 'Dictate' }),
     );
     dictationStatus = h('span', { class: 'dictation-status', role: 'status', 'aria-live': 'polite' });
-    dictationRow = h('div', { class: 'dictation-row prompt-tools-row' }, attachBtn, attachInput, dictationBtn, dictationStatus);
+    dictationRow = h('div', { class: 'dictation-row composer-tools prompt-tools-row' }, attachBtn, attachInput, dictationBtn, dictationStatus);
   }
 
-  // Project
+  const composer = h(
+    'div',
+    { class: `composer${promptEditable ? '' : ' is-readonly'}` },
+    promptInput,
+    attachmentsList,
+    dictationRow,
+  );
+  const promptField = registerField(
+    'prompt',
+    h(
+      'div',
+      { class: 'field prompt-field' },
+      h('label', { class: 'field-label', htmlFor: 'kb-prompt', text: 'Prompt' }),
+      composer,
+      makeError('prompt'),
+      makeError('attachments'),
+      promptHelp,
+    ),
+  );
+
+  // Project context chip sits under the title.
   const projectSelect = h('select', {
-    class: 'select-input',
+    class: 'project-select',
     id: 'kb-project',
     disabled: !projectEditable,
     onChange: (event) => {
       if (!editor) return;
-      const scope = scopeForSelectId((event.target as HTMLSelectElement).value);
+      const select = event.target as HTMLSelectElement;
+      const scope = scopeForSelectId(select.value);
       if (scope) {
         editor.project = scope;
         clearEditorFieldError('project');
+        const projectText = select.selectedOptions[0]?.textContent ?? scope.label ?? scope.id;
+        if (editorView?.projectName) {
+          editorView.projectName.textContent = projectText;
+          editorView.projectName.title = projectText;
+        }
         scheduleEditorSave(0);
       }
     },
+  });
+  const projectName = h('span', {
+    class: 'project-pick-name',
+    text: e.project.label || e.project.id,
+    title: e.project.label || e.project.id,
   });
   const projectField = registerField(
     'project',
     h(
       'div',
-      { class: 'field' },
-      h('label', { class: 'field-label', htmlFor: 'kb-project', text: 'Project' }),
-      projectSelect,
+      { class: 'field project-field' },
+      h('label', { class: 'micro project-label', htmlFor: 'kb-project', text: 'Project' }),
+      h(
+        'div',
+        { class: 'project-pick' },
+        icon('folder', 13, 'project-pick-icon'),
+        projectName,
+        icon('chevron', 11, 'project-pick-chevron'),
+        projectSelect,
+      ),
       makeError('project'),
     ),
   );
 
   let modelValue: HTMLElement | null = null;
-  let chooseModelBtn: HTMLButtonElement | null = null;
-  let useDefaultBtn: HTMLButtonElement | null = null;
+  let modelBadge: HTMLSpanElement | null = null;
+  let modelChevron: HTMLSpanElement | null = null;
+  let modelTriggerBtn: HTMLButtonElement | null = null;
+  let modelResetBtn: HTMLButtonElement | null = null;
   let variantSelect: HTMLSelectElement | null = null;
+  let variantValue: HTMLSpanElement | null = null;
+  let variantBadge: HTMLSpanElement | null = null;
   let agentSelect: HTMLSelectElement | null = null;
+  let agentValue: HTMLSpanElement | null = null;
+  let agentBadge: HTMLSpanElement | null = null;
 
-  const controls: HTMLElement[] = hidePrompt
-    ? [projectField]
-    : dictationRow
-      ? [promptField, dictationRow, projectField]
-      : [promptField, projectField];
+  const controls: HTMLElement[] = [];
+  if (!hidePrompt) controls.push(promptField);
 
   if (modelAgentEditable) {
-    modelValue = h('span', { class: 'model-value' });
-    chooseModelBtn = h(
+    agentSelect = h('select', {
+      class: 'config-native-select',
+      id: 'kb-agent',
+      onChange: (event) => {
+        if (!editor) return;
+        editor.agent = (event.target as HTMLSelectElement).value;
+        clearEditorFieldError('agent');
+        syncEditorDom();
+        scheduleEditorSave(0);
+      },
+    });
+    fillAgentSelect(agentSelect, e.agent, false);
+    agentValue = h('span', { class: 'value-text' });
+    agentBadge = h('span', { class: 'badge config-badge', text: 'Default' });
+    const agentCell = h(
+      'div',
+      { class: 'config-cell select-cell' },
+      h('div', { class: 'cell-top' }, h('label', { class: 'micro', htmlFor: 'kb-agent', text: 'Agent' }), agentBadge),
+      h('div', { class: 'value' }, agentValue, icon('chevron', 12, 'cell-chevron')),
+      agentSelect,
+    );
+    const agentField = registerField(
+      'agent',
+      h('div', { class: 'field config-field' }, agentCell, makeError('agent')),
+    );
+
+    modelValue = h('span', { class: 'model-value value-text' });
+    modelBadge = h('span', { class: 'badge config-badge model-badge', text: 'Default' });
+    modelChevron = h('span', { class: 'cell-chevron' }, icon('chevron', 12));
+    modelTriggerBtn = h(
       'button',
       {
-        class: 'btn btn-sm btn-secondary',
+        class: 'model-trigger',
         type: 'button',
         onClick: () => void chooseModelForEditor(),
       },
-      h('span', { text: 'Choose model' }),
+      h('span', { class: 'cell-top' }, h('span', { class: 'micro', text: 'Model' }), modelBadge),
+      h('span', { class: 'value' }, modelValue, modelChevron),
     );
-    useDefaultBtn = h(
+    modelResetBtn = h(
       'button',
       {
-        class: 'btn btn-sm btn-ghost',
+        class: 'icon-btn model-reset',
         type: 'button',
-        onClick: () => {
+        hidden: true,
+        'aria-label': 'Use default model',
+        onClick: (event) => {
+          event.stopPropagation();
           if (!editor || editor.pickingModel || editor.closing) return;
           editor.model = null;
           editor.errors.model = undefined;
@@ -2504,21 +2594,16 @@ function openEditorOverlay(): void {
           scheduleEditorSave(0);
         },
       },
-      h('span', { text: 'Use default' }),
+      icon('refresh', 13),
     );
+    const modelCell = h('div', { class: 'config-cell model-cell' }, modelTriggerBtn, modelResetBtn);
     const modelField = registerField(
       'model',
-      h(
-        'div',
-        { class: 'field' },
-        h('span', { class: 'field-label', text: 'Model' }),
-        h('div', { class: 'model-row' }, modelValue, h('div', { class: 'model-actions' }, chooseModelBtn, useDefaultBtn)),
-        makeError('model'),
-      ),
+      h('div', { class: 'field config-field config-field-model' }, modelCell, makeError('model')),
     );
 
     variantSelect = h('select', {
-      class: 'select-input',
+      class: 'config-native-select',
       id: 'kb-variant',
       onChange: (event) => {
         if (!editor) return;
@@ -2529,39 +2614,29 @@ function openEditorOverlay(): void {
       },
     });
     fillVariantSelect(variantSelect, e.variant, false);
+    variantValue = h('span', { class: 'value-text' });
+    variantBadge = h('span', { class: 'badge config-badge', text: 'Default' });
+    const variantCell = h(
+      'div',
+      { class: 'config-cell select-cell' },
+      h('div', { class: 'cell-top' }, h('label', { class: 'micro', htmlFor: 'kb-variant', text: 'Thinking' }), variantBadge),
+      h('div', { class: 'value' }, variantValue, icon('chevron', 12, 'cell-chevron')),
+      variantSelect,
+    );
     const variantField = registerField(
       'variant',
-      h(
-        'div',
-        { class: 'field' },
-        h('label', { class: 'field-label', htmlFor: 'kb-variant', text: 'Thinking' }),
-        variantSelect,
-        makeError('variant'),
-      ),
+      h('div', { class: 'field config-field' }, variantCell, makeError('variant')),
     );
 
-    agentSelect = h('select', {
-      class: 'select-input',
-      id: 'kb-agent',
-      onChange: (event) => {
-        if (!editor) return;
-        editor.agent = (event.target as HTMLSelectElement).value;
-        clearEditorFieldError('agent');
-        scheduleEditorSave(0);
-      },
-    });
-    fillAgentSelect(agentSelect, e.agent, false);
-    const agentField = registerField(
-      'agent',
+    controls.push(
       h(
         'div',
-        { class: 'field' },
-        h('label', { class: 'field-label', htmlFor: 'kb-agent', text: 'Agent' }),
-        agentSelect,
-        makeError('agent'),
+        { class: 'config-row', role: 'group', 'aria-label': 'Run settings' },
+        agentField,
+        modelField,
+        variantField,
       ),
     );
-    controls.push(modelField, variantField, agentField);
   }
 
   const formErrorText = h('span', { class: 'form-error-message' });
@@ -2642,15 +2717,16 @@ function openEditorOverlay(): void {
   // debounced PATCH/POST calls; closing the dialog flushes pending changes.
   const dialog = h(
     'div',
-    { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': e.mode === 'create' ? 'New card' : 'Edit card' },
+    { class: 'dialog editor-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': e.mode === 'create' ? 'New card' : 'Edit card' },
     h('div', { class: 'dialog-head' }, titleField, closeBtn),
-    h('div', { class: 'dialog-body' }, ...controls, retryConfirmEl, formError),
+    h('div', { class: 'editor-context' }, projectField),
+    h('div', { class: 'dialog-body' }, formError, ...controls, retryConfirmEl),
   );
   const openSessionBtn = editCard?.linkedSessionId
     ? h(
         'button',
         {
-          class: 'btn btn-secondary',
+          class: 'btn btn-sm btn-secondary',
           type: 'button',
           onClick: () => {
             if (!editor || editor.saving || editor.pickingModel || editor.closing) return;
@@ -2660,7 +2736,7 @@ function openEditorOverlay(): void {
             void handleOpenSession(card);
           },
         },
-        icon('open', 14),
+        icon('open', 13),
         h('span', { text: 'Open session' }),
       )
     : null;
@@ -2668,7 +2744,7 @@ function openEditorOverlay(): void {
     ? h(
         'button',
         {
-          class: 'btn btn-secondary',
+          class: 'btn btn-sm btn-secondary',
           type: 'button',
           title: 'Warns first: OpenChamber may already have created a session for the failed start.',
           onClick: () => {
@@ -2679,7 +2755,7 @@ function openEditorOverlay(): void {
             }
           },
         },
-        icon('retry', 14),
+        icon('retry', 13),
         h('span', { text: 'Retry start' }),
       )
     : null;
@@ -2687,7 +2763,7 @@ function openEditorOverlay(): void {
     ? h(
         'button',
         {
-          class: 'btn btn-ghost btn-danger-text',
+          class: 'btn btn-sm btn-ghost btn-danger-text editor-delete-btn',
           type: 'button',
           title: 'Delete this card. The OpenChamber session is not deleted.',
           onClick: () => {
@@ -2702,13 +2778,27 @@ function openEditorOverlay(): void {
             }
           },
         },
-        icon('trash', 14),
+        icon('trash', 13),
         h('span', { text: 'Delete' }),
       )
     : null;
-  const footerActions = h('div', { class: 'dialog-foot-left' }, openSessionBtn, retryBtn, deleteBtn);
-  if (footerActions.childNodes.length > 0) {
-    dialog.append(h('div', { class: 'dialog-foot' }, footerActions));
+  const saveStateText = h('span', { class: 'save-state-text', text: 'Saved' });
+  const saveState = h(
+    'span',
+    { class: 'editor-save-state', role: 'status', 'aria-live': 'polite' },
+    icon('check', 12),
+    saveStateText,
+  );
+  const footerLeft = h(
+    'div',
+    { class: 'dialog-foot-left' },
+    openSessionBtn,
+    retryBtn,
+    e.mode === 'edit' ? saveState : null,
+  );
+  const footerRight = deleteBtn ? h('div', { class: 'dialog-foot-right' }, deleteBtn) : null;
+  if (footerLeft.childNodes.length > 0 || footerRight) {
+    dialog.append(h('div', { class: 'dialog-foot' }, footerLeft, footerRight));
   }
 
   const overlay = h('div', {
@@ -2746,11 +2836,20 @@ function openEditorOverlay(): void {
     attachInput,
     attachmentsSignature: '',
     projectSelect,
+    projectName,
     modelValue,
-    chooseModelBtn,
-    useDefaultBtn,
+    modelBadge,
+    modelChevron,
+    modelTriggerBtn,
+    modelResetBtn,
     variantSelect,
+    variantValue,
+    variantBadge,
     agentSelect,
+    agentValue,
+    agentBadge,
+    saveState,
+    saveStateText,
     fieldWraps,
     errorEls,
     formError,
@@ -2833,11 +2932,13 @@ function refreshEditorErrors(): void {
         ? view.promptInput
         : field === 'project'
           ? view.projectSelect
-          : field === 'variant'
-            ? view.variantSelect
-            : field === 'agent'
-              ? view.agentSelect
-              : null;
+          : field === 'model'
+            ? view.modelTriggerBtn
+            : field === 'variant'
+              ? view.variantSelect
+              : field === 'agent'
+                ? view.agentSelect
+                : null;
     if (control) control.setAttribute('aria-invalid', message ? 'true' : 'false');
   }
   const formMessage = editor.errors.form ?? '';
@@ -2861,36 +2962,88 @@ function syncEditorDom(): void {
   if (view.promptInput.value !== e.prompt) view.promptInput.value = e.prompt;
   view.promptInput.readOnly = !promptEditable || locked;
 
-  fillProjectSelect(view.projectSelect, e.project, locked || !projectEditable);
+  const projectDisabled = locked || !projectEditable;
+  fillProjectSelect(view.projectSelect, e.project, projectDisabled);
+  const selectedProject = view.projectSelect.selectedOptions[0];
+  const projectText = selectedProject?.textContent ?? e.project.label ?? e.project.id;
+  if (view.projectName) {
+    view.projectName.textContent = projectText;
+    view.projectName.title = projectText;
+  }
+  view.projectSelect.closest('.project-pick')?.classList.toggle('is-disabled', projectDisabled);
+  view.promptInput.closest('.composer')?.classList.toggle('is-readonly', !promptEditable || locked);
 
   if (modelAgentEditable) {
     const pickerAvailable = hostReady?.features?.modelPicker === true;
+    const combinedModel = modelLabel(e.model, e.variant);
+    const baseModel = modelBaseLabel(e.model);
+    const modelIsOverride = e.model !== null;
     if (view.modelValue) {
-      const combined = modelLabel(e.model, e.variant);
-      view.modelValue.textContent = combined;
-      view.modelValue.classList.toggle('is-override', Boolean(e.model || e.variant));
-      view.modelValue.title = e.model || e.variant ? combined : `OpenChamber default: ${combined}`;
+      renderModelValue(view.modelValue, baseModel);
+      view.modelValue.classList.toggle('is-override', modelIsOverride);
+      view.modelValue.title = modelIsOverride ? combinedModel : `OpenChamber default: ${combinedModel}`;
     }
-    if (view.chooseModelBtn) {
-      view.chooseModelBtn.disabled = e.pickingModel || locked || !pickerAvailable;
-      view.chooseModelBtn.title = pickerAvailable ? '' : 'The model picker is not available in this version of OpenChamber.';
-      clear(view.chooseModelBtn);
+    if (view.modelBadge) view.modelBadge.hidden = modelIsOverride;
+    if (view.modelTriggerBtn) {
+      view.modelTriggerBtn.disabled = e.pickingModel || locked || !pickerAvailable;
+      view.modelTriggerBtn.title = pickerAvailable
+        ? modelIsOverride
+          ? `Current model: ${combinedModel}`
+          : `OpenChamber default: ${combinedModel}`
+        : 'The model picker is not available in this version of OpenChamber.';
+      const defaultLabel = defaultModelText();
+      const currentModelLabel = modelIsOverride
+        ? baseModel
+        : defaultLabel === 'OpenChamber default'
+          ? 'OpenChamber default'
+          : `OpenChamber default (${defaultLabel})`;
+      view.modelTriggerBtn.setAttribute('aria-label', `Choose model. Current: ${currentModelLabel}`);
+      const modelCell = view.modelTriggerBtn.closest('.config-cell');
+      modelCell?.classList.toggle('is-disabled', locked || !pickerAvailable);
+      modelCell?.classList.toggle('is-busy', e.pickingModel);
+    }
+    if (view.modelResetBtn) {
+      view.modelResetBtn.hidden = !modelIsOverride;
+      view.modelResetBtn.disabled = e.pickingModel || locked;
+      view.modelResetBtn.title = `Use OpenChamber's default (${defaultModelText()})`;
+    }
+    if (view.modelChevron) {
+      clear(view.modelChevron);
       if (e.pickingModel) {
-        view.chooseModelBtn.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }), h('span', { text: 'Opening picker…' }));
+        view.modelChevron.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }));
       } else {
-        view.chooseModelBtn.append(h('span', { text: 'Choose model' }));
+        view.modelChevron.append(icon('chevron', 12));
       }
-    }
-    if (view.useDefaultBtn) {
-      view.useDefaultBtn.disabled = e.pickingModel || locked || e.model === null;
-      view.useDefaultBtn.title = `Use OpenChamber's default (${defaultModelText()})`;
     }
     if (view.variantSelect) {
       fillVariantSelect(view.variantSelect, e.variant, locked);
+      const variant = normalizeVariant(e.variant);
+      if (view.variantValue) view.variantValue.textContent = variantLabel(variant);
+      if (view.variantBadge) view.variantBadge.hidden = variant !== null;
+      view.variantSelect.closest('.config-cell')?.classList.toggle('is-disabled', locked);
     }
     if (view.agentSelect) {
       fillAgentSelect(view.agentSelect, e.agent, locked);
+      const agent = normalizeAgent(e.agent);
+      if (view.agentValue) {
+        view.agentValue.textContent = agentCellLabel(agent);
+        view.agentValue.title = agent
+          ? agent
+          : board.defaults.agent
+            ? `OpenChamber default: ${board.defaults.agent}`
+            : 'OpenChamber default';
+      }
+      if (view.agentBadge) view.agentBadge.hidden = agent !== null;
+      view.agentSelect.closest('.config-cell')?.classList.toggle('is-disabled', locked);
     }
+  }
+
+  if (view.saveState && view.saveStateText) {
+    const hasErrors = Object.values(e.errors).some((message) => Boolean(message));
+    const failed = !e.saving && hasErrors;
+    view.saveState.classList.toggle('is-saving', e.saving);
+    view.saveState.classList.toggle('is-error', failed);
+    view.saveStateText.textContent = e.saving ? 'Saving…' : failed ? 'Not saved' : 'Saved';
   }
 
   view.closeBtn.disabled = locked || e.pickingModel;

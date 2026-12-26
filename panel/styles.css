@@ -1314,35 +1314,553 @@ button.chip:disabled {
   }
 }
 
-.model-row {
-  display: flex;
+/* ------------------------------------------------------------------------- */
+/* Card editor — Composer layout                                             */
+/* ------------------------------------------------------------------------- */
+
+.editor-dialog .dialog-head {
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px 16px 0;
+  border-bottom: 0;
+}
+
+.editor-dialog .dialog-head > .icon-btn {
+  margin-top: 2px;
+}
+
+.editor-dialog .title-input {
+  width: 100%;
+  height: 32px;
+  margin-left: -5px;
+  padding: 0 5px;
+  border-color: transparent;
+  border-radius: calc(var(--kb-radius) - 3px);
+  background: transparent;
+  box-shadow: none;
+  font-size: 1.125rem;
+  font-weight: 650;
+  letter-spacing: -0.012em;
+  line-height: 1.2;
+}
+
+.editor-dialog .title-input:hover:not(:disabled),
+.editor-dialog .title-input:focus-visible {
+  background: color-mix(in srgb, var(--kb-fg) 4%, transparent);
+}
+
+.editor-dialog .title-input:focus-visible {
+  outline: 2px solid var(--kb-focus);
+  outline-offset: 1px;
+}
+
+.editor-dialog .title-input:disabled {
+  border-color: transparent;
+  background: transparent;
+}
+
+.editor-dialog .editor-context {
+  min-width: 0;
+  padding: 2px 16px 12px;
+}
+
+.editor-dialog .project-field {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.editor-dialog .micro {
+  color: var(--kb-muted);
+  font-size: 0.625rem;
+  font-weight: 650;
+  letter-spacing: 0.075em;
+  line-height: 1;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.editor-dialog .project-pick {
+  position: relative;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 7px;
-  padding: 7px 8px;
+  gap: 6px;
+  max-width: min(300px, 100%);
+  height: 27px;
+  padding: 0 8px 0 7px;
   border: 1px solid var(--kb-border);
   border-radius: calc(var(--kb-radius) - 2px);
-  background: color-mix(in srgb, var(--kb-elevated) 62%, transparent);
-}
-
-.model-value {
-  flex: 1 1 140px;
-  min-width: 0;
+  background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
+  color: var(--kb-fg);
   font-size: 0.75rem;
   font-weight: 550;
-  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-.model-value.is-override {
+.editor-dialog .project-pick:hover {
+  border-color: color-mix(in srgb, var(--kb-border) 58%, var(--kb-fg));
+  background: var(--kb-hover);
+}
+
+.editor-dialog .project-pick:focus-within {
+  outline: 2px solid var(--kb-focus);
+  outline-offset: 2px;
+}
+
+.editor-dialog .project-pick.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.editor-dialog .project-pick.is-disabled:hover {
+  border-color: var(--kb-border);
+  background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
+}
+
+.editor-dialog .project-pick-icon,
+.editor-dialog .project-pick-chevron {
+  flex: none;
+  color: var(--kb-muted);
+}
+
+.editor-dialog .project-pick-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-dialog .project-select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.editor-dialog .project-select:disabled {
+  cursor: not-allowed;
+}
+
+.editor-dialog .project-select:focus-visible {
+  outline: none;
+}
+
+.editor-dialog .project-field.has-error .project-pick {
+  border-color: color-mix(in srgb, var(--kb-error) 58%, var(--kb-border));
+}
+
+.editor-dialog .dialog-body {
+  gap: 12px;
+  padding: 0 16px 14px;
+}
+
+.editor-dialog .prompt-field {
+  gap: 6px;
+}
+
+.editor-dialog .prompt-field > .field-label {
+  font-size: 0.75rem;
+  line-height: 1.25;
+}
+
+.editor-dialog .composer {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid var(--kb-border);
+  border-radius: calc(var(--kb-radius) + 2px);
+  background: color-mix(in srgb, var(--kb-elevated) 76%, var(--kb-bg));
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.1);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.editor-dialog .composer:focus-within {
+  border-color: color-mix(in srgb, var(--kb-focus) 66%, var(--kb-border));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--kb-focus) 16%, transparent), inset 0 1px 2px rgb(0 0 0 / 0.1);
+}
+
+.editor-dialog .composer.is-readonly {
+  background: color-mix(in srgb, var(--kb-subtle) 55%, var(--kb-bg));
+}
+
+.editor-dialog .composer.is-readonly:focus-within {
+  border-color: var(--kb-border);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.1);
+}
+
+.editor-dialog .prompt-textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 136px;
+  max-height: 42vh;
+  padding: 11px 12px 5px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--kb-fg);
+  box-shadow: none;
+  font-size: 0.8125rem;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.editor-dialog .prompt-textarea:focus-visible {
+  outline: none;
+}
+
+.editor-dialog .prompt-textarea[readonly] {
+  background: transparent;
+  color: var(--kb-muted);
+  cursor: default;
+  resize: none;
+}
+
+.editor-dialog .prompt-field.has-error .composer {
+  border-color: color-mix(in srgb, var(--kb-error) 58%, var(--kb-border));
+}
+
+.editor-dialog .composer .attachment-list {
+  padding: 4px 10px 9px;
+}
+
+.editor-dialog .composer .attachment-item {
+  padding: 3px 5px 3px 4px;
+  border-radius: calc(var(--kb-radius) - 1px);
+}
+
+.editor-dialog .composer .attachment-item.is-image {
+  padding-left: 4px;
+}
+
+.editor-dialog .composer .attachment-thumb-wrap {
+  width: 32px;
+  height: 32px;
+}
+
+.editor-dialog .composer .attachment-file-icon {
+  width: 28px;
+  height: 28px;
+}
+
+.editor-dialog .composer .attachment-name {
+  max-width: 190px;
+}
+
+.editor-dialog .composer .attachment-size {
+  font-size: 0.625rem;
+}
+
+.editor-dialog .composer-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 0;
+  padding: 6px 7px;
+  border-top: 1px solid color-mix(in srgb, var(--kb-border) 65%, transparent);
+  background: color-mix(in srgb, var(--kb-bg) 42%, transparent);
+}
+
+.editor-dialog .composer-tools .btn {
+  height: 27px;
+  gap: 6px;
+  padding: 0 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--kb-muted);
+  font-size: 0.75rem;
+  font-weight: 550;
+}
+
+.editor-dialog .composer-tools .btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--kb-hover);
+  color: var(--kb-fg);
+}
+
+.editor-dialog .composer-tools .dictation-btn.is-recording {
+  border-color: color-mix(in srgb, var(--kb-error) 52%, var(--kb-border));
+  background: color-mix(in srgb, var(--kb-error) 11%, var(--kb-elevated));
+  color: var(--kb-error-text);
+}
+
+.editor-dialog .composer-tools .dictation-btn.is-recording:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--kb-error) 62%, var(--kb-border));
+  background: color-mix(in srgb, var(--kb-error) 17%, var(--kb-elevated));
+}
+
+.editor-dialog .composer-tools .dictation-status {
+  margin-left: auto;
+  font-size: 0.75rem;
+}
+
+.editor-dialog .config-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 0.78fr) minmax(228px, 2.02fr) minmax(112px, 0.85fr);
+  align-items: start;
+  gap: 0;
+}
+
+.editor-dialog .config-field {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.editor-dialog .config-field + .config-field {
+  margin-left: -1px;
+}
+
+.editor-dialog .config-cell {
+  position: relative;
+  height: 55px;
+  min-width: 0;
+  border: 1px solid var(--kb-border);
+  background: color-mix(in srgb, var(--kb-elevated) 66%, var(--kb-bg));
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.editor-dialog .config-field:first-child .config-cell {
+  border-radius: var(--kb-radius) 0 0 var(--kb-radius);
+}
+
+.editor-dialog .config-field:last-child .config-cell {
+  border-radius: 0 var(--kb-radius) var(--kb-radius) 0;
+}
+
+.editor-dialog .config-cell:hover {
+  background: color-mix(in srgb, var(--kb-elevated) 52%, var(--kb-fg) 6%);
+}
+
+.editor-dialog .config-cell:focus-within {
+  z-index: 2;
+  outline: 2px solid var(--kb-focus);
+  outline-offset: 2px;
+  background: color-mix(in srgb, var(--kb-elevated) 52%, var(--kb-fg) 6%);
+}
+
+.editor-dialog .config-cell.is-disabled {
+  opacity: 0.62;
+}
+
+.editor-dialog .config-cell.is-disabled:hover {
+  background: color-mix(in srgb, var(--kb-elevated) 66%, var(--kb-bg));
+}
+
+.editor-dialog .config-field.has-error .config-cell {
+  border-color: color-mix(in srgb, var(--kb-error) 58%, var(--kb-border));
+}
+
+.editor-dialog .config-cell.select-cell {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 7px 10px 8px;
+}
+
+.editor-dialog .config-native-select {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 1rem;
+}
+
+.editor-dialog .config-native-select:disabled {
+  cursor: not-allowed;
+}
+
+.editor-dialog .config-native-select:focus-visible {
+  outline: none;
+}
+
+.editor-dialog .model-cell {
+  padding: 0;
+}
+
+.editor-dialog .model-trigger {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 100%;
+  height: 100%;
+  padding: 7px 10px 8px;
+  border: 0;
+  border-radius: inherit;
+  appearance: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.editor-dialog .model-trigger:disabled {
+  cursor: not-allowed;
+}
+
+.editor-dialog .model-trigger:focus-visible {
+  outline: none;
+}
+
+.editor-dialog .cell-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.editor-dialog .config-badge {
+  flex: none;
+  padding: 1.5px 5px;
+  border: 1px solid color-mix(in srgb, var(--kb-border) 88%, transparent);
+  border-radius: 999px;
+  background: var(--kb-subtle);
+  color: var(--kb-muted);
+  font-size: 0.5625rem;
+  font-weight: 600;
+  letter-spacing: 0.055em;
+  line-height: 1.2;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.editor-dialog .config-cell .value {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  color: var(--kb-fg);
+  font-size: 0.8125rem;
+  font-weight: 550;
+  line-height: 1.2;
+}
+
+.editor-dialog .value-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.editor-dialog .cell-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--kb-muted);
+  opacity: 0.8;
+}
+
+.editor-dialog .cell-chevron .mini-spinner {
+  width: 10px;
+  height: 10px;
+}
+
+.editor-dialog .model-value {
   font-family: var(--kb-mono);
   font-size: 0.6875rem;
   font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
-.model-actions {
+.editor-dialog .model-provider {
+  color: var(--kb-muted);
+}
+
+.editor-dialog .model-reset {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  z-index: 2;
+  width: 20px;
+  height: 20px;
+  border-radius: calc(var(--kb-radius) - 3px);
+  background: transparent;
+  color: var(--kb-muted);
+}
+
+.editor-dialog .model-reset:hover:not(:disabled) {
+  background: var(--kb-hover);
+  color: var(--kb-fg);
+}
+
+.editor-dialog .dialog-foot {
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px 11px;
+}
+
+.editor-dialog .dialog-foot-left {
+  gap: 10px;
+  margin-right: auto;
+}
+
+.editor-dialog .dialog-foot-right {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.editor-dialog .editor-save-state {
+  display: inline-flex;
+  align-items: center;
   gap: 5px;
+  color: var(--kb-muted);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+.editor-dialog .editor-save-state .icon {
+  color: color-mix(in srgb, var(--kb-success) 72%, var(--kb-muted));
+}
+
+.editor-dialog .editor-save-state.is-saving .icon {
+  color: var(--kb-muted);
+  opacity: 0.7;
+}
+
+.editor-dialog .editor-save-state.is-error,
+.editor-dialog .editor-save-state.is-error .icon {
+  color: var(--kb-error-text);
+}
+
+.editor-dialog .editor-delete-btn {
+  margin-right: -5px;
+  padding: 0 7px;
+  gap: 6px;
+  font-size: 0.75rem;
 }
 
 .defaults-box {
@@ -1500,6 +2018,47 @@ button.chip:disabled {
 /* ------------------------------------------------------------------------- */
 /* Narrow panels                                                             */
 /* ------------------------------------------------------------------------- */
+
+@media (max-width: 520px) {
+  .editor-dialog .config-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .editor-dialog .config-field,
+  .editor-dialog .config-field + .config-field {
+    margin-left: 0;
+  }
+
+  .editor-dialog .config-field:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .editor-dialog .config-field:nth-child(3) {
+    grid-column: 2;
+    grid-row: 1;
+    margin-left: -1px;
+  }
+
+  .editor-dialog .config-field.config-field-model {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    margin-top: -1px;
+    margin-left: 0;
+  }
+
+  .editor-dialog .config-field:nth-child(1) .config-cell {
+    border-radius: var(--kb-radius) 0 0 0;
+  }
+
+  .editor-dialog .config-field:nth-child(3) .config-cell {
+    border-radius: 0 var(--kb-radius) 0 0;
+  }
+
+  .editor-dialog .config-field-model .config-cell {
+    border-radius: 0 0 var(--kb-radius) var(--kb-radius);
+  }
+}
 
 @media (max-width: 420px) {
   .topbar {
