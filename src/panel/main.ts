@@ -1229,7 +1229,7 @@ function renderCard(card: KanbanCard): HTMLElement {
     parts.push(
       h('p', {
         class: `card-prompt${promptText ? '' : ' is-empty'}`,
-        text: promptText ? card.prompt : 'No prompt yet — add one before moving to Ready.',
+        text: promptText ? card.prompt : 'No prompt yet',
       }),
     );
   }
