@@ -106,10 +106,6 @@ function defaultVariantText(): string {
   return board.defaults.variant ?? 'default';
 }
 
-function defaultAgentText(): string {
-  return board.defaults.agent ?? 'OpenChamber default';
-}
-
 function variantLabel(variant: string | null): string {
   const trimmed = variant?.trim() ?? '';
   return trimmed || defaultVariantText();
@@ -145,12 +141,49 @@ function previewModelLabel(model: ModelRef | null, variant: string | null): stri
 
 function agentLabel(agent: string | null): string {
   const trimmed = agent?.trim() ?? '';
-  return trimmed || defaultAgentText();
+  if (trimmed) return agentDisplayName(trimmed);
+  return board.defaults.agent ? agentDisplayName(board.defaults.agent) : 'OpenChamber default';
+}
+
+const BUILTIN_AGENT_LABELS: Record<string, string> = {
+  build: 'Build',
+  plan: 'Plan',
+  general: 'General',
+  explore: 'Explore',
+};
+
+const BUILTIN_AGENT_COLORS: Record<string, string> = {
+  build: 'var(--kb-success)',
+  plan: 'var(--kb-info)',
+  general: 'var(--kb-primary)',
+  explore: 'var(--kb-warning)',
+};
+
+const AGENT_COLOR_PALETTE = ['var(--kb-info)', 'var(--kb-success)', 'var(--kb-warning)', 'var(--kb-primary)'];
+
+function agentDisplayName(agent: string): string {
+  const trimmed = agent.trim();
+  return BUILTIN_AGENT_LABELS[trimmed] ?? trimmed;
+}
+
+function agentDotColor(agent: string): string {
+  const builtin = BUILTIN_AGENT_COLORS[agent];
+  if (builtin) return builtin;
+  let hash = 0;
+  for (let index = 0; index < agent.length; index += 1) {
+    hash = (Math.imul(hash, 31) + agent.charCodeAt(index)) >>> 0;
+  }
+  return AGENT_COLOR_PALETTE[hash % AGENT_COLOR_PALETTE.length] ?? 'var(--kb-muted)';
 }
 
 function agentCellLabel(agent: string | null): string {
   const trimmed = agent?.trim() ?? '';
-  return trimmed || board.defaults.agent || 'default';
+  if (trimmed) return agentDisplayName(trimmed);
+  return board.defaults.agent ? agentDisplayName(board.defaults.agent) : 'default';
+}
+
+function variantCellLabel(variant: string | null): string {
+  return variantLabel(variant).toLowerCase();
 }
 
 let refreshError: string | null = null;
@@ -1560,17 +1593,17 @@ type EditorView = {
   attachBtn: HTMLButtonElement | null;
   attachInput: HTMLInputElement | null;
   attachmentsSignature: string;
-  projectSelect: HTMLSelectElement;
+  projectTriggerBtn: HTMLButtonElement;
   projectName: HTMLSpanElement;
   modelValue: HTMLElement | null;
   modelBadge: HTMLSpanElement | null;
   modelChevron: HTMLSpanElement | null;
   modelTriggerBtn: HTMLButtonElement | null;
   modelResetBtn: HTMLButtonElement | null;
-  variantSelect: HTMLSelectElement | null;
+  variantTriggerBtn: HTMLButtonElement | null;
   variantValue: HTMLSpanElement | null;
   variantBadge: HTMLSpanElement | null;
-  agentSelect: HTMLSelectElement | null;
+  agentTriggerBtn: HTMLButtonElement | null;
   agentValue: HTMLSpanElement | null;
   agentBadge: HTMLSpanElement | null;
   saveState: HTMLSpanElement | null;
@@ -1664,63 +1697,6 @@ function normalizeVariant(value: string | null): string | null {
 
 function modelRefsEqual(left: ModelRef | null, right: ModelRef | null): boolean {
   return (left?.providerID ?? null) === (right?.providerID ?? null) && (left?.modelID ?? null) === (right?.modelID ?? null);
-}
-
-function scopeForSelectId(id: string): ProjectScope | null {
-  const choice = getProjectChoices().find((entry) => entry.id === id);
-  if (choice) return scopeForChoice(choice);
-  if (editor && editor.project.id === id) return { ...editor.project };
-  return null;
-}
-
-function fillVariantSelect(select: HTMLSelectElement, selected: string | null, disabled: boolean): void {
-  if (select.options.length === 0) {
-    const defaultOption = board.defaults.variant ? `Default (${board.defaults.variant})` : 'Default';
-    select.append(h('option', { value: '', text: defaultOption }));
-    for (const option of VARIANT_OPTIONS) {
-      select.append(h('option', { value: option, text: option }));
-    }
-  }
-  const wanted = selected ?? '';
-  if (wanted && !Array.from(select.options).some((option) => option.value === wanted)) {
-    select.append(h('option', { value: wanted, text: wanted }));
-  }
-  select.value = wanted;
-  select.disabled = disabled;
-}
-
-function fillAgentSelect(select: HTMLSelectElement, selected: string | null, disabled: boolean): void {
-  if (select.options.length === 0) {
-    const defaultOption = board.defaults.agent ? `Default (${board.defaults.agent})` : 'Default';
-    select.append(h('option', { value: '', text: defaultOption }));
-    for (const agent of board.agents) {
-      select.append(h('option', { value: agent, text: agent }));
-    }
-  }
-  const wanted = selected?.trim() ?? '';
-  if (wanted && !Array.from(select.options).some((option) => option.value === wanted)) {
-    select.append(h('option', { value: wanted, text: wanted }));
-  }
-  select.value = wanted;
-  select.disabled = disabled;
-}
-
-function fillProjectSelect(select: HTMLSelectElement, selected: ProjectScope, disabled: boolean): void {
-  const choices = getProjectChoices();
-  const rows: Array<{ id: string; label: string; unavailable?: boolean }> = choices.map((choice) => ({ id: choice.id, label: choice.label }));
-  if (!choices.some((choice) => choice.id === selected.id)) {
-    rows.push({
-      id: selected.id,
-      label: `${selected.label || selected.id}${projectsState === 'ready' ? ' (unavailable)' : ''}`,
-      unavailable: projectsState === 'ready',
-    });
-  }
-  clear(select);
-  for (const row of rows) {
-    select.append(h('option', { value: row.id, text: row.label, disabled: row.unavailable }));
-  }
-  select.value = selected.id;
-  select.disabled = disabled;
 }
 
 // ---------------------------------------------------------------------------
@@ -2480,45 +2456,33 @@ function openEditorOverlay(): void {
   );
 
   // Project context chip sits under the title.
-  const projectSelect = h('select', {
-    class: 'project-select',
-    id: 'kb-project',
-    disabled: !projectEditable,
-    onChange: (event) => {
-      if (!editor) return;
-      const select = event.target as HTMLSelectElement;
-      const scope = scopeForSelectId(select.value);
-      if (scope) {
-        editor.project = scope;
-        clearEditorFieldError('project');
-        const projectText = select.selectedOptions[0]?.textContent ?? scope.label ?? scope.id;
-        if (editorView?.projectName) {
-          editorView.projectName.textContent = projectText;
-          editorView.projectName.title = projectText;
-        }
-        scheduleEditorSave(0);
-      }
-    },
-  });
   const projectName = h('span', {
     class: 'project-pick-name',
     text: e.project.label || e.project.id,
     title: e.project.label || e.project.id,
   });
+  const projectTriggerBtn = h(
+    'button',
+    {
+      class: 'project-pick',
+      id: 'kb-project',
+      type: 'button',
+      disabled: !projectEditable,
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+      onClick: () => openProjectEditorMenu(),
+    },
+    icon('folder', 13, 'project-pick-icon'),
+    projectName,
+    icon('chevron', 11, 'project-pick-chevron'),
+  );
   const projectField = registerField(
     'project',
     h(
       'div',
       { class: 'field project-field' },
-      h('label', { class: 'micro project-label', htmlFor: 'kb-project', text: 'Project' }),
-      h(
-        'div',
-        { class: 'project-pick' },
-        icon('folder', 13, 'project-pick-icon'),
-        projectName,
-        icon('chevron', 11, 'project-pick-chevron'),
-        projectSelect,
-      ),
+      h('span', { class: 'micro project-label', text: 'Project' }),
+      projectTriggerBtn,
       makeError('project'),
     ),
   );
@@ -2528,10 +2492,10 @@ function openEditorOverlay(): void {
   let modelChevron: HTMLSpanElement | null = null;
   let modelTriggerBtn: HTMLButtonElement | null = null;
   let modelResetBtn: HTMLButtonElement | null = null;
-  let variantSelect: HTMLSelectElement | null = null;
+  let variantTriggerBtn: HTMLButtonElement | null = null;
   let variantValue: HTMLSpanElement | null = null;
   let variantBadge: HTMLSpanElement | null = null;
-  let agentSelect: HTMLSelectElement | null = null;
+  let agentTriggerBtn: HTMLButtonElement | null = null;
   let agentValue: HTMLSpanElement | null = null;
   let agentBadge: HTMLSpanElement | null = null;
 
@@ -2539,27 +2503,22 @@ function openEditorOverlay(): void {
   if (!hidePrompt) controls.push(promptField);
 
   if (modelAgentEditable) {
-    agentSelect = h('select', {
-      class: 'config-native-select',
-      id: 'kb-agent',
-      onChange: (event) => {
-        if (!editor) return;
-        editor.agent = (event.target as HTMLSelectElement).value;
-        clearEditorFieldError('agent');
-        syncEditorDom();
-        scheduleEditorSave(0);
-      },
-    });
-    fillAgentSelect(agentSelect, e.agent, false);
     agentValue = h('span', { class: 'value-text' });
     agentBadge = h('span', { class: 'badge config-badge', text: 'Default' });
-    const agentCell = h(
-      'div',
-      { class: 'config-cell select-cell' },
-      h('div', { class: 'cell-top' }, h('label', { class: 'micro', htmlFor: 'kb-agent', text: 'Agent' }), agentBadge),
-      h('div', { class: 'value' }, agentValue, icon('chevron', 12, 'cell-chevron')),
-      agentSelect,
+    agentTriggerBtn = h(
+      'button',
+      {
+        class: 'config-trigger select-trigger agent-trigger',
+        id: 'kb-agent',
+        type: 'button',
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false',
+        onClick: () => openAgentMenu(),
+      },
+      h('span', { class: 'cell-top' }, h('span', { class: 'micro', text: 'Agent' }), agentBadge),
+      h('span', { class: 'value' }, agentValue, icon('chevron', 12, 'cell-chevron')),
     );
+    const agentCell = h('div', { class: 'config-cell select-cell' }, agentTriggerBtn);
     const agentField = registerField(
       'agent',
       h('div', { class: 'field config-field' }, agentCell, makeError('agent')),
@@ -2571,7 +2530,7 @@ function openEditorOverlay(): void {
     modelTriggerBtn = h(
       'button',
       {
-        class: 'model-trigger',
+        class: 'config-trigger model-trigger',
         type: 'button',
         onClick: () => void chooseModelForEditor(),
       },
@@ -2592,6 +2551,7 @@ function openEditorOverlay(): void {
           editor.errors.model = undefined;
           syncEditorDom();
           scheduleEditorSave(0);
+          editorView?.modelTriggerBtn?.focus();
         },
       },
       icon('refresh', 13),
@@ -2602,27 +2562,22 @@ function openEditorOverlay(): void {
       h('div', { class: 'field config-field config-field-model' }, modelCell, makeError('model')),
     );
 
-    variantSelect = h('select', {
-      class: 'config-native-select',
-      id: 'kb-variant',
-      onChange: (event) => {
-        if (!editor) return;
-        editor.variant = normalizeVariant((event.target as HTMLSelectElement).value);
-        clearEditorFieldError('variant');
-        syncEditorDom();
-        scheduleEditorSave(0);
-      },
-    });
-    fillVariantSelect(variantSelect, e.variant, false);
     variantValue = h('span', { class: 'value-text' });
     variantBadge = h('span', { class: 'badge config-badge', text: 'Default' });
-    const variantCell = h(
-      'div',
-      { class: 'config-cell select-cell' },
-      h('div', { class: 'cell-top' }, h('label', { class: 'micro', htmlFor: 'kb-variant', text: 'Thinking' }), variantBadge),
-      h('div', { class: 'value' }, variantValue, icon('chevron', 12, 'cell-chevron')),
-      variantSelect,
+    variantTriggerBtn = h(
+      'button',
+      {
+        class: 'config-trigger select-trigger variant-trigger',
+        id: 'kb-variant',
+        type: 'button',
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false',
+        onClick: () => openThinkingMenu(),
+      },
+      h('span', { class: 'cell-top' }, h('span', { class: 'micro', text: 'Thinking' }), variantBadge),
+      h('span', { class: 'value' }, variantValue, icon('chevron', 12, 'cell-chevron')),
     );
+    const variantCell = h('div', { class: 'config-cell select-cell' }, variantTriggerBtn);
     const variantField = registerField(
       'variant',
       h('div', { class: 'field config-field' }, variantCell, makeError('variant')),
@@ -2814,6 +2769,7 @@ function openEditorOverlay(): void {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      if (closeActiveMenu(true)) return;
       if (dictation) {
         cancelDictation();
         return;
@@ -2821,7 +2777,10 @@ function openEditorOverlay(): void {
       void requestCloseEditor(true);
       return;
     }
-    if (event.key === 'Tab') trapFocus(event, dialog);
+    if (event.key === 'Tab') {
+      if (document.querySelector('.kb-menu')) return;
+      trapFocus(event, dialog);
+    }
   };
   window.addEventListener('keydown', onKeyDown, true);
   editorKeydown = onKeyDown;
@@ -2835,17 +2794,17 @@ function openEditorOverlay(): void {
     attachBtn,
     attachInput,
     attachmentsSignature: '',
-    projectSelect,
+    projectTriggerBtn,
     projectName,
     modelValue,
     modelBadge,
     modelChevron,
     modelTriggerBtn,
     modelResetBtn,
-    variantSelect,
+    variantTriggerBtn,
     variantValue,
     variantBadge,
-    agentSelect,
+    agentTriggerBtn,
     agentValue,
     agentBadge,
     saveState,
@@ -2868,7 +2827,110 @@ function openEditorOverlay(): void {
   if (e.mode === 'edit' && titleEditable) titleInput.select();
 }
 
+function openProjectEditorMenu(): void {
+  const e = editor;
+  const trigger = editorView?.projectTriggerBtn;
+  if (!e || !trigger || e.closing || trigger.disabled) return;
+  const choices = getProjectChoices();
+  const items: MenuItem[] = [];
+  const stillExists = choices.some((choice) => choice.id === e.project.id);
+  if (!stillExists) {
+    items.push({
+      id: e.project.id,
+      label: `${e.project.label || e.project.id} (unavailable)`,
+      icon: e.project.id === CHATS_SCOPE_ID ? 'chat' : 'folder',
+      disabled: true,
+    });
+  }
+  for (const choice of choices) {
+    items.push({
+      id: choice.id,
+      label: choice.label,
+      icon: choice.kind === 'chats' ? 'chat' : 'folder',
+      checked: choice.id === e.project.id,
+    });
+  }
+  toggleAnchoredMenu(trigger, items, {
+    ariaLabel: 'Project',
+    onPick: (id) => {
+      const owner = editor;
+      const choice = getProjectChoices().find((entry) => entry.id === id);
+      if (!owner || owner.closing || !choice) return;
+      const scope = scopeForChoice(choice);
+      if (owner.project.id === scope.id && owner.project.label === scope.label) {
+        editorView?.projectTriggerBtn.focus();
+        return;
+      }
+      owner.project = scope;
+      owner.errors.project = undefined;
+      syncEditorDom();
+      scheduleEditorSave(0);
+      editorView?.projectTriggerBtn.focus();
+    },
+  });
+}
+
+function openAgentMenu(): void {
+  const e = editor;
+  const trigger = editorView?.agentTriggerBtn;
+  if (!e || !trigger || e.closing || trigger.disabled) return;
+  const current = normalizeAgent(e.agent);
+  const agents = [...board.agents];
+  if (current && !agents.includes(current)) agents.push(current);
+  const items: MenuItem[] = [
+    { id: '', label: 'Default', checked: current === null },
+    ...agents.map((agent) => ({
+      id: agent,
+      label: agentDisplayName(agent),
+      dotColor: agentDotColor(agent),
+      checked: current === agent,
+    })),
+  ];
+  toggleAnchoredMenu(trigger, items, {
+    ariaLabel: 'Agent',
+    onPick: (id) => {
+      const owner = editor;
+      if (!owner || owner.closing) return;
+      owner.agent = id;
+      owner.errors.agent = undefined;
+      syncEditorDom();
+      scheduleEditorSave(0);
+      editorView?.agentTriggerBtn?.focus();
+    },
+  });
+}
+
+function openThinkingMenu(): void {
+  const e = editor;
+  const trigger = editorView?.variantTriggerBtn;
+  if (!e || !trigger || e.closing || trigger.disabled) return;
+  const current = normalizeVariant(e.variant);
+  const variants: string[] = [...VARIANT_OPTIONS];
+  if (current && !variants.includes(current)) variants.push(current);
+  const items: MenuItem[] = [
+    { id: '', label: 'default', checked: current === null },
+    ...variants.map((variant) => ({
+      id: variant,
+      label: variant.toLowerCase(),
+      checked: current === variant,
+    })),
+  ];
+  toggleAnchoredMenu(trigger, items, {
+    ariaLabel: 'Thinking',
+    onPick: (id) => {
+      const owner = editor;
+      if (!owner || owner.closing) return;
+      owner.variant = normalizeVariant(id);
+      owner.errors.variant = undefined;
+      syncEditorDom();
+      scheduleEditorSave(0);
+      editorView?.variantTriggerBtn?.focus();
+    },
+  });
+}
+
 function closeEditorOverlay(restoreFocus = true): void {
+  closeActiveMenu();
   cancelDictation();
   releaseEditorPendingPreviews(editor);
   if (editor && editor.saveTimer !== null) {
@@ -2931,13 +2993,13 @@ function refreshEditorErrors(): void {
       : field === 'prompt'
         ? view.promptInput
         : field === 'project'
-          ? view.projectSelect
+          ? view.projectTriggerBtn
           : field === 'model'
             ? view.modelTriggerBtn
             : field === 'variant'
-              ? view.variantSelect
+              ? view.variantTriggerBtn
               : field === 'agent'
-                ? view.agentSelect
+                ? view.agentTriggerBtn
                 : null;
     if (control) control.setAttribute('aria-invalid', message ? 'true' : 'false');
   }
@@ -2963,14 +3025,25 @@ function syncEditorDom(): void {
   view.promptInput.readOnly = !promptEditable || locked;
 
   const projectDisabled = locked || !projectEditable;
-  fillProjectSelect(view.projectSelect, e.project, projectDisabled);
-  const selectedProject = view.projectSelect.selectedOptions[0];
-  const projectText = selectedProject?.textContent ?? e.project.label ?? e.project.id;
+  const projectText = `${e.project.label || e.project.id}${isProjectUnavailable(e.project.id) ? ' (unavailable)' : ''}`;
+  view.projectTriggerBtn.disabled = projectDisabled;
+  view.projectTriggerBtn.classList.toggle('is-disabled', projectDisabled);
+  view.projectTriggerBtn.title = projectDisabled
+    ? e.column === 'done'
+      ? 'Project is read-only on Done cards.'
+      : 'Project locked once work starts.'
+    : 'Change project';
+  view.projectTriggerBtn.setAttribute('aria-label', `Choose project. Current: ${projectText}`);
   if (view.projectName) {
     view.projectName.textContent = projectText;
     view.projectName.title = projectText;
   }
-  view.projectSelect.closest('.project-pick')?.classList.toggle('is-disabled', projectDisabled);
+  const projectIconEl = view.projectTriggerBtn.querySelector<HTMLSpanElement>('.project-pick-icon');
+  const projectIconKind: IconName = e.project.id === CHATS_SCOPE_ID ? 'chat' : 'folder';
+  if (projectIconEl && projectIconEl.dataset.kind !== projectIconKind) {
+    projectIconEl.innerHTML = icon(projectIconKind, 13).innerHTML;
+    projectIconEl.dataset.kind = projectIconKind;
+  }
   view.promptInput.closest('.composer')?.classList.toggle('is-readonly', !promptEditable || locked);
 
   if (modelAgentEditable) {
@@ -3015,26 +3088,39 @@ function syncEditorDom(): void {
         view.modelChevron.append(icon('chevron', 12));
       }
     }
-    if (view.variantSelect) {
-      fillVariantSelect(view.variantSelect, e.variant, locked);
+    if (view.variantTriggerBtn) {
       const variant = normalizeVariant(e.variant);
-      if (view.variantValue) view.variantValue.textContent = variantLabel(variant);
+      const variantText = variantCellLabel(variant);
+      if (view.variantValue) {
+        view.variantValue.textContent = variantText;
+        view.variantValue.title = variant ? variantText : `OpenChamber default: ${variantText}`;
+      }
       if (view.variantBadge) view.variantBadge.hidden = variant !== null;
-      view.variantSelect.closest('.config-cell')?.classList.toggle('is-disabled', locked);
+      view.variantTriggerBtn.disabled = locked;
+      view.variantTriggerBtn.setAttribute(
+        'aria-label',
+        `Choose thinking level. Current: ${variantText}${variant === null ? ' (OpenChamber default)' : ''}`,
+      );
+      view.variantTriggerBtn.closest('.config-cell')?.classList.toggle('is-disabled', locked);
     }
-    if (view.agentSelect) {
-      fillAgentSelect(view.agentSelect, e.agent, locked);
+    if (view.agentTriggerBtn) {
       const agent = normalizeAgent(e.agent);
+      const agentText = agentCellLabel(agent);
       if (view.agentValue) {
-        view.agentValue.textContent = agentCellLabel(agent);
+        view.agentValue.textContent = agentText;
         view.agentValue.title = agent
-          ? agent
+          ? agentDisplayName(agent)
           : board.defaults.agent
-            ? `OpenChamber default: ${board.defaults.agent}`
+            ? `OpenChamber default: ${agentDisplayName(board.defaults.agent)}`
             : 'OpenChamber default';
       }
       if (view.agentBadge) view.agentBadge.hidden = agent !== null;
-      view.agentSelect.closest('.config-cell')?.classList.toggle('is-disabled', locked);
+      view.agentTriggerBtn.disabled = locked;
+      view.agentTriggerBtn.setAttribute(
+        'aria-label',
+        `Choose agent. Current: ${agentText}${agent === null ? ' (OpenChamber default)' : ''}`,
+      );
+      view.agentTriggerBtn.closest('.config-cell')?.classList.toggle('is-disabled', locked);
     }
   }
 
@@ -3109,8 +3195,6 @@ function syncEditorFieldsFromState(): void {
   const view = editorView;
   view.titleInput.value = editor.title;
   view.promptInput.value = editor.prompt;
-  if (view.variantSelect) fillVariantSelect(view.variantSelect, editor.variant, false);
-  if (view.agentSelect) fillAgentSelect(view.agentSelect, editor.agent, false);
   syncEditorDom();
 }
 

@@ -1361,7 +1361,7 @@ button.chip:disabled {
 
 .editor-dialog .editor-context {
   min-width: 0;
-  padding: 2px 16px 12px;
+  padding: 10px 16px 12px;
 }
 
 .editor-dialog .project-field {
@@ -1384,7 +1384,7 @@ button.chip:disabled {
 }
 
 .editor-dialog .project-pick {
-  position: relative;
+  appearance: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -1395,27 +1395,32 @@ button.chip:disabled {
   border-radius: calc(var(--kb-radius) - 2px);
   background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
   color: var(--kb-fg);
+  font-family: inherit;
   font-size: 0.75rem;
   font-weight: 550;
+  line-height: 1.2;
+  text-align: left;
   cursor: pointer;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-.editor-dialog .project-pick:hover {
+.editor-dialog .project-pick:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--kb-border) 58%, var(--kb-fg));
   background: var(--kb-hover);
 }
 
-.editor-dialog .project-pick:focus-within {
+.editor-dialog .project-pick:focus-visible {
   outline: 2px solid var(--kb-focus);
   outline-offset: 2px;
 }
 
+.editor-dialog .project-pick:disabled,
 .editor-dialog .project-pick.is-disabled {
   opacity: 0.62;
   cursor: not-allowed;
 }
 
+.editor-dialog .project-pick:disabled:hover,
 .editor-dialog .project-pick.is-disabled:hover {
   border-color: var(--kb-border);
   background: color-mix(in srgb, var(--kb-elevated) 82%, transparent);
@@ -1432,29 +1437,6 @@ button.chip:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.editor-dialog .project-select {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  opacity: 0;
-  appearance: none;
-  background: transparent;
-  cursor: pointer;
-  font-size: 1rem;
-}
-
-.editor-dialog .project-select:disabled {
-  cursor: not-allowed;
-}
-
-.editor-dialog .project-select:focus-visible {
-  outline: none;
 }
 
 .editor-dialog .project-field.has-error .project-pick {
@@ -1667,42 +1649,7 @@ button.chip:disabled {
   border-color: color-mix(in srgb, var(--kb-error) 58%, var(--kb-border));
 }
 
-.editor-dialog .config-cell.select-cell {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 7px 10px 8px;
-}
-
-.editor-dialog .config-native-select {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  opacity: 0;
-  appearance: none;
-  background: transparent;
-  cursor: pointer;
-  font-size: 1rem;
-}
-
-.editor-dialog .config-native-select:disabled {
-  cursor: not-allowed;
-}
-
-.editor-dialog .config-native-select:focus-visible {
-  outline: none;
-}
-
-.editor-dialog .model-cell {
-  padding: 0;
-}
-
-.editor-dialog .model-trigger {
+.editor-dialog .config-trigger {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -1719,11 +1666,11 @@ button.chip:disabled {
   cursor: pointer;
 }
 
-.editor-dialog .model-trigger:disabled {
+.editor-dialog .config-trigger:disabled {
   cursor: not-allowed;
 }
 
-.editor-dialog .model-trigger:focus-visible {
+.editor-dialog .config-trigger:focus-visible {
   outline: none;
 }
 
@@ -2001,6 +1948,13 @@ button.chip:disabled {
 
 .kb-menu-item-icon {
   color: var(--kb-muted);
+}
+
+.kb-menu-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
 }
 
 .kb-menu-item-label {

@@ -148,6 +148,7 @@ export type MenuItem = {
   id: string;
   label: string;
   icon?: IconName;
+  dotColor?: string;
   checked?: boolean;
   disabled?: boolean;
   hint?: string;
@@ -155,6 +156,7 @@ export type MenuItem = {
 
 export type MenuOptions = {
   label?: string;
+  ariaLabel?: string;
   onPick: (id: string) => void;
 };
 
@@ -162,8 +164,10 @@ type ActiveMenu = { close: (restoreFocus?: boolean) => void };
 let activeMenu: ActiveMenu | null = null;
 let activeAnchor: HTMLButtonElement | null = null;
 
-export function closeActiveMenu(): void {
-  activeMenu?.close(false);
+export function closeActiveMenu(restoreFocus = false): boolean {
+  if (!activeMenu) return false;
+  activeMenu.close(restoreFocus);
+  return true;
 }
 
 export function toggleAnchoredMenu(anchor: HTMLButtonElement, items: readonly MenuItem[], options: MenuOptions): void {
@@ -178,11 +182,22 @@ export function openAnchoredMenu(anchor: HTMLButtonElement, items: readonly Menu
   closeActiveMenu();
 
   const menuRoot = document.querySelector<HTMLElement>('#menu-root') ?? document.body;
-  const menu = h('div', { class: 'kb-menu', role: 'menu', 'aria-label': options.label ?? 'Options' });
+  const menu = h('div', {
+    class: 'kb-menu',
+    role: 'menu',
+    'aria-label': options.ariaLabel ?? options.label ?? 'Options',
+  });
   if (options.label) menu.append(h('div', { class: 'kb-menu-label', text: options.label }));
 
   const buttons: HTMLButtonElement[] = [];
   for (const item of items) {
+    let lead: HTMLElement | null = null;
+    if (item.dotColor) {
+      lead = h('span', { class: 'kb-menu-dot', 'aria-hidden': 'true' });
+      lead.style.background = item.dotColor;
+    } else if (item.icon) {
+      lead = icon(item.icon, 14, 'kb-menu-item-icon');
+    }
     const button = h(
       'button',
       {
@@ -198,7 +213,7 @@ export function openAnchoredMenu(anchor: HTMLButtonElement, items: readonly Menu
           options.onPick(item.id);
         },
       },
-      item.icon ? icon(item.icon, 14, 'kb-menu-item-icon') : null,
+      lead,
       h('span', { class: 'kb-menu-item-label', text: item.label }),
       item.checked ? icon('check', 14, 'kb-menu-check') : null,
     );
@@ -262,7 +277,7 @@ export function openAnchoredMenu(anchor: HTMLButtonElement, items: readonly Menu
       return;
     }
     if (event.key === 'Tab') {
-      close(false);
+      close(true);
       return;
     }
     const itemsNow = enabledButtons();
