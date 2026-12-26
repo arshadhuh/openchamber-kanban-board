@@ -1002,20 +1002,16 @@ function renderCard(card: KanbanCard): HTMLElement {
       actions.append(actionButton(label, onClick, { disabled: busy, ...options }));
     };
 
-    if (card.column === 'draft') {
-      add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
-    } else if (card.column === 'ready') {
+    if (card.column === 'ready') {
       add('Start work', () => void handleStart(card), {
         variant: 'primary',
         icon: 'play',
         loading: pendingAction === 'start',
         title: "Starts a new OpenChamber session in the card's project.",
       });
-      add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'in-progress') {
       if (card.linkedSessionId) {
         add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
-        add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
       } else if (failedOrInterrupted) {
         add('Retry start', () => {
           confirmRetryId = card.id;
@@ -1030,36 +1026,24 @@ function renderCard(card: KanbanCard): HTMLElement {
           icon: 'arrowLeft',
           title: 'Clears the failed start. The prompt stays locked until you move the card back to Draft.',
         });
-        add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
-      } else {
-        add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
       }
     } else if (card.column === 'review') {
       if (card.linkedSessionId) {
         add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
       }
-      add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'done') {
       if (card.linkedSessionId) {
         add('Open session', () => void handleOpenSession(card), { variant: 'secondary', icon: 'open' });
       }
-      add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     }
 
-    parts.push(actions);
+    if (actions.childNodes.length > 0) parts.push(actions);
   }
 
-  // The whole card is the edit/open target. Buttons inside the card keep
-  // their own click behavior, and Done cards (which cannot be edited) open
-  // their linked session instead. Draft/Ready/Review cards can also be
-  // dragged onto their valid target sections.
-  const cardAction = confirmingRetry || busy
-    ? null
-    : card.column === 'done'
-      ? card.linkedSessionId
-        ? () => void handleOpenSession(card)
-        : null
-      : () => openEditorForEdit(card.id);
+  // The whole card opens the editor modal (read-only for Done cards), which
+  // also holds Delete. Buttons inside the card keep their own click behavior.
+  // Draft/Ready/Review cards can also be dragged onto valid target sections.
+  const cardAction = confirmingRetry || busy ? null : () => openEditorForEdit(card.id);
   const moveTargets = confirmingRetry || busy ? [] : manualMoveTargets(card);
   const draggable = moveTargets.length > 0;
 
@@ -1072,10 +1056,10 @@ function renderCard(card: KanbanCard): HTMLElement {
       tabIndex: cardAction ? 0 : undefined,
       draggable,
       title: cardAction
-        ? card.column === 'done'
-          ? 'Open session'
-          : draggable
-            ? 'Click to edit · Drag to move'
+        ? draggable
+          ? 'Click to open · Drag to move'
+          : card.column === 'done'
+            ? 'Open card'
             : 'Edit card'
         : undefined,
       onPointerDown: draggable
@@ -1291,6 +1275,7 @@ type EditorView = {
   saveBtn: HTMLButtonElement;
   cancelBtn: HTMLButtonElement;
   closeBtn: HTMLButtonElement;
+  deleteBtn: HTMLButtonElement | null;
 };
 
 let editor: EditorState | null = null;
@@ -1363,7 +1348,7 @@ function openNewCardEditor(): void {
 
 function openEditorForEdit(cardId: string): void {
   const card = board.state?.cards.find((entry) => entry.id === cardId);
-  if (!card || card.column === 'done') return;
+  if (!card) return;
   closeActiveMenu();
   const project = { ...card.project };
   editor = {
@@ -1655,7 +1640,9 @@ function openEditorOverlay(): void {
       ? 'Draft: title, prompt, and project are editable. Saving does not move the card.'
       : e.column === 'ready'
         ? 'Ready: title, project, model, and agent can still change. The prompt is locked.'
-        : 'Only the title can be edited here. Prompt, project, model, and agent are locked.';
+        : e.column === 'done'
+          ? 'Done: this card is read-only. Delete removes the card, not its session.'
+          : 'Only the title can be edited here. Prompt, project, model, and agent are locked.';
 
   const closeBtn = h(
     'button',
@@ -1696,7 +1683,30 @@ function openEditorOverlay(): void {
     type: 'button',
     onClick: () => void submitEditor(),
   });
-  dialog.append(h('div', { class: 'dialog-foot' }, cancelBtn, saveBtn));
+  const deleteBtn = e.mode === 'edit' && e.cardId
+    ? h(
+        'button',
+        {
+          class: 'btn btn-ghost btn-danger-text editor-delete-btn',
+          type: 'button',
+          title: 'Delete this card. The OpenChamber session is not deleted.',
+          onClick: () => {
+            if (!editor || editor.saving || editor.pickingModel || !editor.cardId) return;
+            const card = board.state?.cards.find((entry) => entry.id === editor?.cardId);
+            if (card) {
+              openDeleteDialog(card);
+            } else {
+              closeEditorOverlay(false);
+              boardNotice = 'That card no longer exists.';
+              renderAll();
+            }
+          },
+        },
+        icon('trash', 14),
+        h('span', { text: 'Delete' }),
+      )
+    : null;
+  dialog.append(h('div', { class: 'dialog-foot' }, deleteBtn, cancelBtn, saveBtn));
 
   const overlay = h('div', {
     class: 'overlay',
@@ -1738,6 +1748,7 @@ function openEditorOverlay(): void {
     saveBtn,
     cancelBtn,
     closeBtn,
+    deleteBtn,
   };
 
   syncEditorDom();
@@ -1858,9 +1869,13 @@ function syncEditorDom(): void {
     }
   }
 
+  const readOnlyDone = e.mode === 'edit' && e.column === 'done';
   view.closeBtn.disabled = busy;
   view.cancelBtn.disabled = busy;
+  view.cancelBtn.textContent = readOnlyDone ? 'Close' : 'Cancel';
+  view.saveBtn.hidden = readOnlyDone;
   view.saveBtn.disabled = busy || e.pickingModel;
+  if (view.deleteBtn) view.deleteBtn.disabled = busy || e.pickingModel;
   clear(view.saveBtn);
   if (busy) {
     view.saveBtn.append(

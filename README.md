@@ -39,7 +39,7 @@ There is no files, network, notifications, transcript or answer-answering permis
 ## Using the board
 
 - **New card** creates a Draft. A card can stay incomplete in Draft; **dragging it to Ready** requires a title, a non-empty prompt, and an available project chip. The prompt locks when the card enters Ready.
-- **Moving cards:** drag a card onto another section. Manual moves are Draft → Ready, Ready → Draft, and Review → Done. Clicking a card opens the editor instead of moving it.
+- **Moving cards:** drag a card onto another section. Manual moves are Draft → Ready, Ready → Draft, and Review → Done. Clicking a card opens its editor modal instead of moving it.
 - **Project chip:** click it in Draft or Ready to pick Chats or an added project. New cards pre-fill the last project picked on a card; if that project is no longer available the board falls back to the currently open project, then Chats. Once work starts, the chip locks.
 - **Model and agent:** new cards show **Model: OpenChamber default** and **Agent: OpenChamber default**. In Ready, clicking the card opens the editor and its model/agent controls: **Choose model** opens OpenChamber's own picker, **Use default** clears the override, and the agent field takes a free-text name (blank means default, max 80 characters). Unset values are omitted when starting so OpenChamber applies its own defaults. Both freeze when work starts.
 - **Start work** moves a Ready card to In Progress and shows **Starting** while OpenChamber creates the session. The card's title stays editable until Done; everything else is frozen.
@@ -51,8 +51,8 @@ There is no files, network, notifications, transcript or answer-answering permis
   - `turn-failed` → **Review · Failed**.
   - `turn-started` on a Review card → back to **In Progress** (answering a question, sending another prompt, retrying, and automatic continuations all count as a new turn).
   - While a card is in Review, events may update its reason, but only a new turn changes its column. Moving a card to Review never stops, pauses, or archives its session.
-- **Review → Done** is manual (drag the card to Done) and final. Done cards are read-only except **Delete** (and **Open session**). Events and reconciliation never change Done cards.
-- **Delete** asks for confirmation and never deletes the session. Deleting a card that is in Review · Needs input clears its sidebar mark.
+- **Review → Done** is manual (drag the card to Done) and final. Clicking a Done card opens a read-only modal; **Open session** stays on the card. Events and reconciliation never change Done cards.
+- **Delete** lives inside the card's editor modal (not on the card face), asks for confirmation, and never deletes the session. Deleting a card that is in Review · Needs input clears its sidebar mark.
 - **Open session** is shown on every linked card.
 - **Sidebar marks** are rebuilt from saved state when the service starts and whenever the board opens / reconciles. One mark remains for a session while any linked card in Review · Needs input points to it.
 - **Reconciliation** runs once when the service starts and once whenever the board opens (no timers or polling). It checks linked In Progress / Review cards with `sessions.status`: `waiting` → Review · Needs input; `busy` makes a Review card In Progress; `idle` moves In Progress to Review · Finished and turns Review · Needs input into Finished. Failed status checks leave cards unchanged and show a notice with **Check again**.
