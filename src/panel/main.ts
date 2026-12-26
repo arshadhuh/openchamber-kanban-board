@@ -481,17 +481,7 @@ function mountShell(): void {
   );
   const noticesEl = h('div', { class: 'notices', id: 'notices', 'aria-live': 'polite' });
   const boardHost = h('div', { class: 'board-host' });
-  const topbar = h(
-    'header',
-    { class: 'topbar' },
-    h(
-      'div',
-      { class: 'brand' },
-      icon('board', 18, 'brand-icon'),
-      h('h1', { text: 'Kanban Board' }),
-    ),
-    h('div', { class: 'topbar-actions' }, countEl, newCardBtn),
-  );
+  const topbar = h('header', { class: 'topbar' }, newCardBtn, countEl);
   const app = h('div', { class: 'app' }, topbar, noticesEl, boardHost);
   root!.append(app);
   shell = { noticesEl, boardHost, countEl, newCardBtn };

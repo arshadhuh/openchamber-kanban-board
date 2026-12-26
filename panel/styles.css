@@ -97,27 +97,6 @@ textarea {
   background: color-mix(in srgb, var(--kb-bg) 88%, var(--kb-elevated));
 }
 
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.brand-icon {
-  color: var(--kb-primary-text);
-}
-
-.brand h1 {
-  margin: 0;
-  font-size: 0.9375rem;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .board-count {
   flex: none;
   padding: 1px 7px;
@@ -129,13 +108,6 @@ textarea {
   font-weight: 550;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.topbar-actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
 }
 
 /* ------------------------------------------------------------------------- */
