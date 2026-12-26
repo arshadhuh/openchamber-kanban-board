@@ -943,7 +943,6 @@ function renderCard(card: KanbanCard): HTMLElement {
 
     if (card.column === 'draft') {
       add('Move to Ready', () => void handleMove(card, 'ready'), { variant: 'primary', icon: 'arrowRight' });
-      add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'ready') {
       add('Start work', () => void handleStart(card), {
@@ -953,12 +952,10 @@ function renderCard(card: KanbanCard): HTMLElement {
         title: "Starts a new OpenChamber session in the card's project.",
       });
       add('Move to Draft', () => void handleMove(card, 'draft'), { variant: 'secondary', icon: 'arrowLeft' });
-      add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'in-progress') {
       if (card.linkedSessionId) {
         add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
-        add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
         add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
       } else if (failedOrInterrupted) {
         add('Retry start', () => {
@@ -974,10 +971,8 @@ function renderCard(card: KanbanCard): HTMLElement {
           icon: 'arrowLeft',
           title: 'Clears the failed start. The prompt stays locked until you move the card back to Draft.',
         });
-        add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
         add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
       } else {
-        add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
         add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
       }
     } else if (card.column === 'review') {
@@ -989,7 +984,6 @@ function renderCard(card: KanbanCard): HTMLElement {
         icon: 'check',
         title: 'Done is final and is never changed automatically.',
       });
-      add('Edit', () => openEditorForEdit(card.id), { variant: 'ghost', icon: 'edit' });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'done') {
       if (card.linkedSessionId) {
@@ -1001,7 +995,46 @@ function renderCard(card: KanbanCard): HTMLElement {
     parts.push(actions);
   }
 
-  return h('article', { class: 'card', 'data-card-id': card.id, 'data-column': card.column }, ...parts);
+  // The whole card is the edit/open target. Buttons inside the card keep
+  // their own click behavior, and Done cards (which cannot be edited) open
+  // their linked session instead.
+  const cardAction = confirmingRetry || busy
+    ? null
+    : card.column === 'done'
+      ? card.linkedSessionId
+        ? () => void handleOpenSession(card)
+        : null
+      : () => openEditorForEdit(card.id);
+
+  return h(
+    'article',
+    {
+      class: `card${cardAction ? ' is-clickable' : ''}`,
+      'data-card-id': card.id,
+      'data-column': card.column,
+      tabIndex: cardAction ? 0 : undefined,
+      title: cardAction ? (card.column === 'done' ? 'Open session' : 'Edit card') : undefined,
+      onClick: cardAction
+        ? (event) => {
+            if (!cardAction) return;
+            const target = event.target;
+            if (target instanceof Element && target.closest('button, a, input, select, textarea')) return;
+            if (window.getSelection()?.toString()) return;
+            cardAction();
+          }
+        : undefined,
+      onKeyDown: cardAction
+        ? (event) => {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              cardAction();
+            }
+          }
+        : undefined,
+    },
+    ...parts,
+  );
 }
 
 // ---------------------------------------------------------------------------
