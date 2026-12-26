@@ -873,6 +873,147 @@ function applyReconcileResults(state, results, now) {
   }
   return { changed: changedIds.length > 0, cardIds: changedIds };
 }
+function importedTitle(value) {
+  const trimmed = value.trim();
+  if (!trimmed)
+    return "Untitled session";
+  return trimmed.slice(0, TITLE_MAX);
+}
+function importedProject(value) {
+  try {
+    return cleanProject(value);
+  } catch {
+    return { ...CHATS_SCOPE };
+  }
+}
+function safeCleanModel(value) {
+  try {
+    return cleanModel(value);
+  } catch {
+    return null;
+  }
+}
+function safeCleanVariant(value) {
+  try {
+    return cleanVariant(value);
+  } catch {
+    return null;
+  }
+}
+function safeCleanAgent(value) {
+  try {
+    return cleanAgent(value);
+  } catch {
+    return null;
+  }
+}
+function applySessionSync(state, sessions, ctx) {
+  const sessionsById = new Map;
+  for (const session of sessions) {
+    const id = typeof session.sessionId === "string" ? session.sessionId.trim() : "";
+    if (!id || id.length > SESSION_ID_MAX)
+      continue;
+    sessionsById.set(id, session);
+  }
+  const targetIds = new Set(sessionsById.keys());
+  const changedIds = new Set;
+  const removedIds = [];
+  const createdIds = [];
+  const keptCards = [];
+  for (const card of state.cards) {
+    if (card.imported && (card.linkedSessionId === null || !targetIds.has(card.linkedSessionId))) {
+      removedIds.push(card.id);
+      continue;
+    }
+    keptCards.push(card);
+  }
+  if (removedIds.length > 0)
+    state.cards = keptCards;
+  for (const card of state.cards) {
+    if (card.linkedSessionId === null)
+      continue;
+    const session = sessionsById.get(card.linkedSessionId);
+    if (!session)
+      continue;
+    let changed = false;
+    const directory = session.directory && session.directory.length <= DIRECTORY_MAX ? session.directory : null;
+    if (directory !== null && card.linkedDirectory !== directory) {
+      card.linkedDirectory = directory;
+      changed = true;
+    }
+    const created = session.createdAt ?? ctx.now;
+    if (session.workState === "done") {
+      if (card.column === "review" || card.column === "in-progress") {
+        card.column = "done";
+        card.reviewReason = null;
+        card.startAttempt = null;
+        card.startedAt = card.startedAt ?? created;
+        card.linkedAt = card.linkedAt ?? created;
+        card.doneAt = session.doneAt ?? session.updatedAt ?? ctx.now;
+        changed = true;
+      }
+    } else if (card.column === "done") {
+      card.column = "review";
+      card.reviewReason = "finished";
+      card.doneAt = null;
+      card.startAttempt = null;
+      card.startedAt = card.startedAt ?? created;
+      card.linkedAt = card.linkedAt ?? created;
+      changed = true;
+    }
+    if (changed) {
+      touch(card, ctx.now);
+      changedIds.add(card.id);
+    }
+  }
+  const ordered = [...sessionsById.values()].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+  const newCards = [];
+  for (const session of ordered) {
+    const sessionId = session.sessionId.trim();
+    if (state.cards.some((card) => card.linkedSessionId === sessionId) || newCards.some((card) => card.linkedSessionId === sessionId)) {
+      continue;
+    }
+    const created = session.createdAt ?? ctx.now;
+    const done = session.workState === "done";
+    const directory = session.directory && session.directory.length <= DIRECTORY_MAX ? session.directory : null;
+    const card = {
+      id: `card_${ctx.newId()}`,
+      title: importedTitle(session.title),
+      prompt: "",
+      column: done ? "done" : "review",
+      project: importedProject(session.project),
+      model: safeCleanModel(session.model),
+      variant: safeCleanVariant(session.variant),
+      agent: safeCleanAgent(session.agent),
+      linkedSessionId: sessionId,
+      linkedDirectory: directory,
+      linkedAt: created,
+      reviewReason: done ? null : "finished",
+      startAttempt: null,
+      createdAt: created,
+      updatedAt: ctx.now,
+      startedAt: created,
+      doneAt: done ? session.doneAt ?? session.updatedAt ?? ctx.now : null,
+      revision: 1,
+      imported: true
+    };
+    newCards.push(card);
+    createdIds.push(card.id);
+  }
+  if (newCards.length > 0) {
+    state.cards.unshift(...newCards);
+    for (const card of newCards)
+      changedIds.add(card.id);
+  }
+  for (const id of removedIds)
+    changedIds.add(id);
+  return {
+    changed: removedIds.length > 0 || createdIds.length > 0 || changedIds.size > 0,
+    changedIds: [...changedIds],
+    createdIds,
+    removedIds
+  };
+}
 function fail(message) {
   throw new StateFileError(message);
 }
@@ -976,12 +1117,16 @@ function storedCard(value, index) {
   const title = rawTitle.trim();
   if (cardColumn !== "draft" && !title)
     fail(`${where}.title cannot be empty outside Draft.`);
+  if (value.imported !== undefined && typeof value.imported !== "boolean") {
+    fail(`${where}.imported must be true or false.`);
+  }
+  const imported = value.imported === true;
   const rawPrompt = value.prompt;
   if (typeof rawPrompt !== "string")
     fail(`${where}.prompt must be text.`);
   if (rawPrompt.length > PROMPT_MAX)
     fail(`${where}.prompt is too long.`);
-  if (cardColumn !== "draft" && !rawPrompt.trim())
+  if (cardColumn !== "draft" && !imported && !rawPrompt.trim())
     fail(`${where}.prompt cannot be empty outside Draft.`);
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
@@ -1065,7 +1210,8 @@ function storedCard(value, index) {
     updatedAt,
     startedAt,
     doneAt,
-    revision
+    revision,
+    ...imported ? { imported: true } : {}
   };
 }
 function parseStoredState(value) {
@@ -1250,6 +1396,279 @@ async function readOpenChamberLocalPort(settingsPath = openChamberSettingsPath()
   }
 }
 
+// src/service/sessions.ts
+import { readFile as readFile3 } from "node:fs/promises";
+import { dirname, join as join3 } from "node:path";
+function asTrimmedString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function asTimestamp(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function normalizePath(value) {
+  let normalized = value.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (/^[a-zA-Z]:\//.test(normalized))
+    normalized = normalized.toLowerCase();
+  return normalized;
+}
+function basenameFromPath(value) {
+  const normalized = value.trim().replace(/[\\/]+$/, "");
+  if (!normalized)
+    return "";
+  const parts = normalized.split(/[\\/]/);
+  return parts[parts.length - 1] ?? "";
+}
+function parseSyncSettingsRecord(text, dataDir) {
+  const chatRoot = join3(dataDir, "chats");
+  if (!text) {
+    return { projects: [], sessionWorkEnabled: true, sessionWorkIncludesPinned: false, chatRoot };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { projects: [], sessionWorkEnabled: true, sessionWorkIncludesPinned: false, chatRoot };
+  }
+  if (!isRecord(parsed)) {
+    return { projects: [], sessionWorkEnabled: true, sessionWorkIncludesPinned: false, chatRoot };
+  }
+  const projects = [];
+  if (Array.isArray(parsed.projects)) {
+    for (const entry of parsed.projects) {
+      if (!isRecord(entry))
+        continue;
+      const id = asTrimmedString(entry.id);
+      const projectPath = asTrimmedString(entry.path);
+      if (!id || !projectPath || id.length > PROJECT_ID_MAX || projectPath.length > DIRECTORY_MAX)
+        continue;
+      const configuredLabel = asTrimmedString(entry.label) || asTrimmedString(entry.name);
+      const label = (configuredLabel || basenameFromPath(projectPath) || projectPath).slice(0, PROJECT_LABEL_MAX);
+      projects.push({ id, path: projectPath, label });
+    }
+  }
+  return {
+    projects,
+    sessionWorkEnabled: parsed.sessionWorkEnabled !== false,
+    sessionWorkIncludesPinned: parsed.sessionWorkIncludesPinned === true,
+    chatRoot
+  };
+}
+function isInChatDirectory(directory, chatRoot) {
+  if (!directory)
+    return false;
+  const target = normalizePath(directory);
+  const root = normalizePath(chatRoot);
+  return Boolean(root) && (target === root || target.startsWith(`${root}/`));
+}
+function isChildSession(item) {
+  const parentID = asTrimmedString(item.parentID);
+  if (parentID)
+    return true;
+  const metadata = isRecord(item.metadata) ? item.metadata : null;
+  const openchamber = metadata && isRecord(metadata.openchamber) ? metadata.openchamber : null;
+  if (!openchamber)
+    return false;
+  const kind = openchamber.kind;
+  if (kind !== "workflow-agent" && kind !== "operator-child")
+    return false;
+  if (kind === "operator-child" && isRecord(openchamber.remoteOwner))
+    return false;
+  return Boolean(asTrimmedString(openchamber.parentID));
+}
+function isPinned(openchamber) {
+  if (!openchamber || !isRecord(openchamber.pinned))
+    return false;
+  return typeof openchamber.pinned.at === "number";
+}
+function safeModel(raw) {
+  if (!isRecord(raw))
+    return null;
+  const providerID = asTrimmedString(raw.providerID);
+  const modelID = asTrimmedString(raw.id) || asTrimmedString(raw.modelID);
+  if (!providerID || !modelID)
+    return null;
+  return {
+    providerID: providerID.slice(0, MODEL_PROVIDER_MAX),
+    modelID: modelID.slice(0, MODEL_ID_MAX)
+  };
+}
+function resolveProjectScope(canonical, directory, projectId, config) {
+  const candidates = [canonical, directory].filter(Boolean);
+  for (const candidate of candidates) {
+    if (isInChatDirectory(candidate, config.chatRoot))
+      return { ...CHATS_SCOPE };
+  }
+  const normalizedCanonical = normalizePath(canonical);
+  const normalizedDirectory = normalizePath(directory);
+  let best = null;
+  let bestLength = -1;
+  for (const project of config.projects) {
+    const base = normalizePath(project.path);
+    if (!base)
+      continue;
+    const matches = [normalizedCanonical, normalizedDirectory].some((target) => target === base || target.length > base.length && target.startsWith(`${base}/`));
+    if (!matches)
+      continue;
+    const exact = normalizedCanonical === base || normalizedDirectory === base;
+    const score = exact ? base.length + 1e6 : base.length;
+    if (score > bestLength) {
+      best = project;
+      bestLength = score;
+    }
+  }
+  if (best)
+    return { id: best.id, label: best.label };
+  const base = canonical || directory || projectId;
+  if (!base)
+    return { ...CHATS_SCOPE };
+  const label = (basenameFromPath(base) || "Project").slice(0, PROJECT_LABEL_MAX);
+  const id = `path_${Buffer.from(base, "utf8").toString("base64url")}`.slice(0, PROJECT_ID_MAX);
+  return { id, label };
+}
+function parseOpenCodeProjects(data) {
+  const rows = Array.isArray(data) ? data : isRecord(data) && Array.isArray(data.data) ? data.data : null;
+  if (!rows)
+    return [];
+  const projects = [];
+  for (const row of rows) {
+    if (!isRecord(row))
+      continue;
+    const id = asTrimmedString(row.id);
+    const canonical = asTrimmedString(row.canonical);
+    if (!id || !canonical)
+      continue;
+    projects.push({ id, canonical });
+  }
+  return projects;
+}
+function mapOpenChamberSessions(items, projects, config) {
+  const canonicalByProjectId = new Map;
+  for (const project of projects)
+    canonicalByProjectId.set(project.id, project.canonical);
+  const seen = new Set;
+  const synced = [];
+  for (const raw of items) {
+    if (!isRecord(raw))
+      continue;
+    const sessionId = asTrimmedString(raw.id);
+    if (!sessionId || seen.has(sessionId))
+      continue;
+    if (isChildSession(raw))
+      continue;
+    const location = isRecord(raw.location) ? raw.location : null;
+    const directory = asTrimmedString(location?.directory) || asTrimmedString(raw.directory);
+    if (directory.length > DIRECTORY_MAX)
+      continue;
+    if (isInChatDirectory(directory, config.chatRoot))
+      continue;
+    const time = isRecord(raw.time) ? raw.time : null;
+    if (typeof time?.archived === "number" && time.archived > 0)
+      continue;
+    const metadata = isRecord(raw.metadata) ? raw.metadata : null;
+    const openchamber = metadata && isRecord(metadata.openchamber) ? metadata.openchamber : null;
+    const work = openchamber && isRecord(openchamber.work) ? openchamber.work : null;
+    const state = work?.state;
+    if (state !== "open" && state !== "done")
+      continue;
+    if (state === "open") {
+      if (!config.sessionWorkEnabled)
+        continue;
+      if (!config.sessionWorkIncludesPinned && isPinned(openchamber))
+        continue;
+    }
+    const projectId = asTrimmedString(raw.projectID);
+    const canonical = projectId && canonicalByProjectId.get(projectId) || directory;
+    const project = resolveProjectScope(canonical, directory, projectId, config);
+    const modelRaw = isRecord(raw.model) ? raw.model : null;
+    const variant = asTrimmedString(modelRaw?.variant).slice(0, VARIANT_MAX) || null;
+    const agent = asTrimmedString(raw.agent).slice(0, AGENT_MAX) || null;
+    seen.add(sessionId);
+    synced.push({
+      sessionId,
+      title: asTrimmedString(raw.title),
+      directory: directory || null,
+      project,
+      workState: state,
+      doneAt: asTimestamp(work?.doneAt),
+      createdAt: asTimestamp(time?.created),
+      updatedAt: asTimestamp(time?.updated),
+      model: safeModel(modelRaw),
+      variant,
+      agent
+    });
+  }
+  return synced;
+}
+async function fetchJson(fetchImpl, url, timeoutMs) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    throw new Error(`OpenChamber's local API is unreachable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    const detail = text.trim().slice(0, 200);
+    throw new Error(`OpenChamber answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error("OpenChamber returned invalid JSON from its local API.");
+  }
+}
+async function fetchAllSessionItems(port, fetchImpl, timeoutMs) {
+  const items = [];
+  const seenCursors = new Set;
+  let cursor = null;
+  for (let page = 0;page < 100; page += 1) {
+    const url = `http://127.0.0.1:${port}/api/session?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+    const data = await fetchJson(fetchImpl, url, timeoutMs);
+    let rows;
+    let nextCursor = null;
+    if (Array.isArray(data)) {
+      rows = data;
+    } else if (isRecord(data) && Array.isArray(data.data)) {
+      rows = data.data;
+      const responseCursor = isRecord(data.cursor) ? data.cursor : null;
+      nextCursor = typeof responseCursor?.next === "string" && responseCursor.next ? responseCursor.next : null;
+    } else {
+      throw new Error("OpenChamber session list has an unknown shape.");
+    }
+    items.push(...rows);
+    if (rows.length === 0 || !nextCursor || seenCursors.has(nextCursor))
+      break;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return items;
+}
+async function readOpenChamberSyncedSessions(options = {}) {
+  const settingsPath = options.settingsPath ?? openChamberSettingsPath();
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  let settingsText = null;
+  try {
+    settingsText = await readFile3(settingsPath, "utf8");
+  } catch {
+    settingsText = null;
+  }
+  const port = settingsText ? parseOpenChamberDesktopPort(settingsText) : null;
+  if (port === null) {
+    throw new Error("OpenChamber desktop port is not available in settings.json.");
+  }
+  const dataDir = options.dataDir ?? dirname(settingsPath);
+  const config = parseSyncSettingsRecord(settingsText, dataDir);
+  const [items, projectRows] = await Promise.all([
+    fetchAllSessionItems(port, fetchImpl, timeoutMs),
+    fetchJson(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null)
+  ]);
+  return mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config);
+}
+
 // src/service/work.ts
 function sessionWorkDoneBody(doneAt) {
   return {
@@ -1350,8 +1769,10 @@ class KanbanService {
   readDefaults;
   readAgents;
   markSessionWorkDone;
+  readSessions;
   markedSessions = new Set;
   workMarkedSessions = new Set;
+  lastSessionSyncError = null;
   effects = new Set;
   effectChain = Promise.resolve();
   reconcileChain = Promise.resolve();
@@ -1365,6 +1786,7 @@ class KanbanService {
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
+    this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
   }
   async init() {
     const loaded = await this.store.load(this.now());
@@ -1550,6 +1972,39 @@ class KanbanService {
     if (this.store.storageError) {
       throw new KanbanError("STATE_UNREADABLE", this.store.storageError, 409);
     }
+    const changedIds = new Set;
+    let syncedSessions = null;
+    try {
+      syncedSessions = await this.readSessions();
+      this.lastSessionSyncError = null;
+    } catch (error) {
+      const message = describeError(error);
+      if (message !== this.lastSessionSyncError) {
+        this.log(`Could not sync OpenChamber sessions: ${message}`);
+        this.lastSessionSyncError = message;
+      }
+    }
+    if (syncedSessions !== null) {
+      const sessions = syncedSessions;
+      const syncOutcome = await this.store.mutate((draft) => {
+        const applied = applySessionSync(draft, sessions, {
+          now: this.now(),
+          newId: () => this.newId()
+        });
+        return { changed: applied.changed, value: applied };
+      });
+      for (const id of syncOutcome.value.changedIds)
+        changedIds.add(id);
+      for (const session of sessions) {
+        const sessionId = session.sessionId.trim();
+        if (!sessionId)
+          continue;
+        if (session.workState === "done")
+          this.workMarkedSessions.add(sessionId);
+        else
+          this.workMarkedSessions.delete(sessionId);
+      }
+    }
     const snapshot = this.store.getState();
     const candidates = snapshot.cards.filter((card) => card.linkedSessionId !== null && (card.column === "in-progress" || card.column === "review")).map((card) => ({ cardId: card.id, title: card.title, sessionId: card.linkedSessionId }));
     const checks = await mapWithConcurrency(candidates, 6, async (candidate) => {
@@ -1565,13 +2020,13 @@ class KanbanService {
       }
     });
     const successful = checks.filter((check) => check.status !== undefined);
-    let changedIds = [];
     if (successful.length > 0) {
       const outcome = await this.store.mutate((draft) => {
         const applied = applyReconcileResults(draft, successful.map((check) => ({ cardId: check.cardId, sessionId: check.sessionId, status: check.status })), this.now());
         return { changed: applied.changed, value: applied.cardIds };
       });
-      changedIds = outcome.value;
+      for (const id of outcome.value)
+        changedIds.add(id);
     }
     const current = this.store.getState();
     const errors = checks.filter((check) => check.error !== undefined).filter((check) => {
@@ -1586,11 +2041,12 @@ class KanbanService {
     const notice = errors.length === 0 ? null : errors.length === 1 ? "Couldn't check 1 linked session. That card was left unchanged." : `Couldn't check ${errors.length} linked sessions. Those cards were left unchanged.`;
     this.enqueueEffect(() => this.syncDoneSessionWork());
     this.schedulePublish(true);
+    const changedIdList = [...changedIds];
     return {
       ok: true,
       checked: candidates.length,
-      changed: changedIds.length,
-      changedIds,
+      changed: changedIdList.length,
+      changedIds: changedIdList,
       errors,
       notice
     };
@@ -1689,8 +2145,8 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 
 // src/service/store.ts
-import { mkdir, open, readFile as readFile3, rename, unlink } from "node:fs/promises";
-import { join as join3 } from "node:path";
+import { mkdir, open, readFile as readFile4, rename, unlink } from "node:fs/promises";
+import { join as join4 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
     super(message);
@@ -1713,7 +2169,7 @@ class StateStore {
   tempCounter = 0;
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = join3(dataDir, "state.json");
+    this.filePath = join4(dataDir, "state.json");
   }
   get storageError() {
     return this.storageProblem;
@@ -1724,7 +2180,7 @@ class StateStore {
   async load(now) {
     let raw;
     try {
-      raw = await readFile3(this.filePath, "utf8");
+      raw = await readFile4(this.filePath, "utf8");
     } catch (error) {
       if (isNotFound(error)) {
         this.state = emptyState();
@@ -1786,7 +2242,7 @@ class StateStore {
 `;
     await mkdir(this.dataDir, { recursive: true });
     this.tempCounter += 1;
-    const tempPath = join3(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
+    const tempPath = join4(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
     let handle = null;
     try {
       handle = await open(tempPath, "wx", 384);

@@ -174,6 +174,8 @@ function createMockHost(token: string) {
 function createMockOpenChamberApi() {
   const state = {
     metadataCalls: [] as Array<{ sessionId: string; body: any }>,
+    sessions: [] as any[],
+    projects: [] as any[],
   };
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -183,7 +185,16 @@ function createMockOpenChamberApi() {
         res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
         res.end(text);
       };
-      const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(req.url ?? '');
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && url.pathname === '/api/session') {
+        reply(200, { data: state.sessions, cursor: {} });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/project') {
+        reply(200, state.projects);
+        return;
+      }
+      const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
       if (req.method !== 'POST' || !match) {
         reply(404, { error: 'Route not found.' });
         return;
@@ -369,7 +380,14 @@ async function main(): Promise<void> {
   const openChamberPort = await openChamberApi.listen();
   const openChamberDataDir = join(baseTemp, 'openchamber');
   await mkdir(openChamberDataDir, { recursive: true });
-  await writeFile(join(openChamberDataDir, 'settings.json'), JSON.stringify({ desktopLocalPort: openChamberPort }), 'utf8');
+  await writeFile(
+    join(openChamberDataDir, 'settings.json'),
+    JSON.stringify({
+      desktopLocalPort: openChamberPort,
+      projects: [{ id: 'path_sidebar', path: 'C:/mock/sidebar', label: 'Sidebar' }],
+    }),
+    'utf8',
+  );
   let service: ServiceProcess | null = null;
   const opened: ServiceProcess[] = [];
 
@@ -973,7 +991,136 @@ async function main(): Promise<void> {
     assert.equal(await readFile(join(badVersionDir, 'state.json'), 'utf8'), versionContents);
     await badVersionService.stop();
 
-    console.log('Smoke test passed: every route, failure path, mark transition, restart, and corruption guard is healthy.');
+    console.log('11. Sidebar In work / done sync into board cards');
+    const syncNow = Date.now();
+    const sidebarSession = (id: string, overrides: Record<string, unknown> = {}) => ({
+      id,
+      projectID: 'proj_sidebar',
+      location: { directory: 'C:/mock/sidebar' },
+      title: `Session ${id}`,
+      agent: 'build',
+      time: { created: syncNow - 5000, updated: syncNow },
+      metadata: { openchamber: { work: { state: 'open', openedAt: syncNow - 5000, openedBy: 'auto' } } },
+      ...overrides,
+    });
+    openChamberApi.state.projects = [{ id: 'proj_sidebar', canonical: 'C:/mock/sidebar' }];
+    openChamberApi.state.sessions = [
+      sidebarSession('ses_sync_busy', {
+        title: 'Sidebar busy',
+        model: { providerID: 'p', id: 'model-x', variant: 'max' },
+      }),
+      sidebarSession('ses_sync_idle', { title: 'Sidebar idle', agent: 'plan' }),
+      sidebarSession('ses_sync_done', {
+        title: 'Sidebar done',
+        metadata: { openchamber: { work: { state: 'done', doneAt: syncNow - 1000 } } },
+      }),
+      sidebarSession('ses_sync_archived', {
+        title: 'Archived open',
+        time: { created: syncNow - 5000, updated: syncNow, archived: syncNow - 500 },
+      }),
+      sidebarSession('ses_sync_chat', {
+        title: 'Chat open',
+        projectID: 'proj_chat',
+        location: { directory: join(openChamberDataDir, 'chats', '2026-12-26', 'session-x') },
+      }),
+      sidebarSession('ses_sync_child', {
+        title: 'Child open',
+        metadata: { openchamber: { kind: 'operator-child', parentID: 'ses_sync_busy', work: { state: 'open' } } },
+      }),
+      sidebarSession('ses_sync_pinned', {
+        title: 'Pinned open',
+        metadata: { openchamber: { pinned: { at: syncNow }, work: { state: 'open' } } },
+      }),
+      sidebarSession('ses_sync_none', {
+        title: 'No work',
+        metadata: { openchamber: {} },
+      }),
+    ];
+    statusMap.set('ses_sync_busy', 'busy');
+    statusMap.set('ses_sync_idle', 'idle');
+    statusMap.set('ses_sync_done', 'idle');
+    const metadataCallsBeforeSync = openChamberApi.state.metadataCalls.length;
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    const cardBySession = (current: any, sessionId: string) =>
+      current.cards.find((card: any) => card.linkedSessionId === sessionId);
+    await waitFor('sidebar sessions imported as cards', async () => {
+      const current = await getState();
+      return Boolean(cardBySession(current, 'ses_sync_busy') && cardBySession(current, 'ses_sync_done'));
+    });
+    let syncedState = await getState();
+    const busyCard = cardBySession(syncedState, 'ses_sync_busy');
+    assert.equal(busyCard.column, 'in-progress');
+    assert.equal(busyCard.imported, true);
+    assert.equal(busyCard.prompt, '');
+    assert.equal(busyCard.title, 'Sidebar busy');
+    assert.deepEqual(busyCard.project, { id: 'path_sidebar', label: 'Sidebar' });
+    assert.deepEqual(busyCard.model, { providerID: 'p', modelID: 'model-x' });
+    assert.equal(busyCard.variant, 'max');
+    assert.equal(busyCard.agent, 'build');
+    assert.equal(busyCard.linkedDirectory, 'C:/mock/sidebar');
+    const idleCard = cardBySession(syncedState, 'ses_sync_idle');
+    assert.equal(idleCard.column, 'review');
+    assert.equal(idleCard.reviewReason, 'finished');
+    assert.equal(idleCard.agent, 'plan');
+    const sidebarDoneCard = cardBySession(syncedState, 'ses_sync_done');
+    assert.equal(sidebarDoneCard.column, 'done');
+    assert.equal(sidebarDoneCard.imported, true);
+    assert.equal(sidebarDoneCard.doneAt, syncNow - 1000);
+    for (const excluded of ['ses_sync_archived', 'ses_sync_chat', 'ses_sync_child', 'ses_sync_pinned', 'ses_sync_none']) {
+      assert.equal(cardBySession(syncedState, excluded), undefined, `${excluded} must not be imported`);
+    }
+    assert.equal(
+      openChamberApi.state.metadataCalls.length,
+      metadataCallsBeforeSync,
+      'Sessions already marked done in the sidebar are not written again',
+    );
+
+    // Marking the idle sidebar session done moves its card to Done without a metadata write.
+    const idleSession = openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_idle')!;
+    idleSession.metadata.openchamber.work = { state: 'done', doneAt: syncNow + 1000 };
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('sidebar Mark done moves the card to Done', async () =>
+      cardBySession(await getState(), 'ses_sync_idle')?.column === 'done');
+    assert.equal(openChamberApi.state.metadataCalls.length, metadataCallsBeforeSync);
+    const movedIdle = cardBySession(await getState(), 'ses_sync_idle');
+    assert.equal(movedIdle.doneAt, syncNow + 1000);
+
+    // Reopening a marked-done session returns its card to Review (waiting -> Needs input).
+    const sidebarDoneSession = openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_done')!;
+    sidebarDoneSession.metadata.openchamber.work = { state: 'open', openedAt: syncNow + 2000, openedBy: 'auto' };
+    statusMap.set('ses_sync_done', 'waiting');
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('reopened sidebar session moves off Done', async () => {
+      const card = cardBySession(await getState(), 'ses_sync_done');
+      return card?.column === 'review' && card.reviewReason === 'needs-input' && card.doneAt === null;
+    });
+
+    // Archiving a sidebar session removes its auto-imported card.
+    const busySession = openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_busy')!;
+    busySession.time.archived = syncNow + 3000;
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('archived sidebar session card removed', async () =>
+      cardBySession(await getState(), 'ses_sync_busy') === undefined);
+
+    // Marking a board-created Review card's session done in the sidebar moves that card to Done.
+    const cardFBeforeSidebarDone = await freshCard(cardF.id);
+    assert.equal(cardFBeforeSidebarDone.column, 'review');
+    openChamberApi.state.sessions.push(sidebarSession('ses_F', {
+      location: { directory: 'C:/mock/ses_F' },
+      title: 'Restart needs input',
+      metadata: { openchamber: { work: { state: 'done', doneAt: syncNow + 4000 } } },
+    }));
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('board-created card follows sidebar Mark done', async () =>
+      (await freshCard(cardF.id))?.column === 'done');
+    assert.equal(openChamberApi.state.metadataCalls.length, metadataCallsBeforeSync);
+
+    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, restart, and corruption guard is healthy.');
   } catch (error) {
     for (const proc of opened) {
       try {

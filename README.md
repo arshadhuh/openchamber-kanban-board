@@ -28,7 +28,7 @@ Or open **Settings → Extensions → Add** and choose the GitHub URL or the fol
 
 The install dialog asks for these, and nothing else:
 
-- **Sessions** — read the project list and open linked sessions.
+- **Sessions** — read the project list and live session state (for sidebar sync) and open linked sessions.
 - **Local service** — a local Node process on loopback that keeps running while OpenChamber runs.
 - **Session control** — start a session and read its status. No answers, no replies, no transcript.
 - **Session events** — `turn-started`, `turn-finished`, `turn-failed`, `permission-asked`, `question-asked` (identifiers only; `content` is not requested).
@@ -51,7 +51,8 @@ There is no files, network, notifications, transcript or answer-answering permis
   - `turn-failed` → **Review · Failed**.
   - `turn-started` on a Review card → back to **In Progress** (answering a question, sending another prompt, retrying, and automatic continuations all count as a new turn).
   - While a card is in Review, events may update its reason, but only a new turn changes its column. Moving a card to Review never stops, pauses, or archives its session.
-- **Review → Done** is manual (drag the card to Done) and final. Moving a card to Done also marks its linked session as done in OpenChamber's built-in **In work** list (the same state as the sidebar's green check / **Mark done**), so it leaves In work. In Progress and Review sessions appear in In work through OpenChamber's normal automatic tracking. Clicking a Done card opens a read-only modal. Events and reconciliation never change Done cards.
+- **Review → Done** is manual (drag the card to Done) and final. Moving a card to Done also marks its linked session as done in OpenChamber's built-in **In work** list (the same state as the sidebar's green check / **Mark done**), so it leaves In work. In Progress and Review sessions appear in In work through OpenChamber's normal automatic tracking. Clicking a Done card opens a read-only modal. Events and reconciliation never move Done cards; only the sidebar sync below can reopen one.
+- **OpenChamber sidebar sync:** the board mirrors the sidebar's session state across all projects, backfilling every existing session on reconcile and following changes while the board is open. Sessions in **In work** become cards — busy sessions in **In Progress**, waiting ones in **Review · Needs input**, idle ones in **Review · Finished**; sessions marked done (green check) become cards in **Done**. Reopening a marked-done session (new message or **Track as in work**) moves its card back to Review / In Progress; archiving or deleting it removes an auto-imported card. Matching the sidebar's In work rule, chat sessions, child sessions, archived sessions, untracked sessions, and pinned sessions (unless `sessionWorkIncludesPinned` is on) are skipped; when `sessionWorkEnabled` is off, no In work sessions are imported. Auto-imported cards take the session's title, project, model, thinking, and agent and have no prompt (the editor hides the Prompt field). Their title is not kept in sync after import. Deleting an auto-imported card does not delete the session; it can come back on a later reconcile while the session is still In work or done.
 - **Delete** lives inside the card's modal (not on the card face), asks for confirmation, and never deletes the session. Deleting a card that is in Review · Needs input clears its sidebar mark.
 - **Open session** lives in the card's modal for every linked card.
 - **Sidebar marks** are rebuilt from saved state when the service starts and whenever the board opens / reconciles. One mark remains for a session while any linked card in Review · Needs input points to it.
@@ -64,6 +65,9 @@ There is no files, network, notifications, transcript or answer-answering permis
 - Default model/thinking/agent values are read from `~/.config/openchamber/settings.json` (`defaultModel` / `defaultVariant` / `defaultAgent`). If that file is unreadable or a key is unset, the UI falls back to "OpenChamber default" (or `default` for thinking).
 - OpenChamber's model picker follows the currently open project, not necessarily the card's chip. A model unavailable in the card's target project fails at start, and the card can return to Ready.
 - OpenChamber's In work state is stored in session metadata (`openchamber.work`). OpenChamber 2.12 has no guest host call for writing it, so the service posts the **Mark done** metadata patch to OpenChamber's local desktop API (`127.0.0.1:<desktopLocalPort>`) using the port saved in `settings.json`. If the local API is unreachable or protected by a UI password, the card still moves and the failure is only logged; Done cards are retried on reconciliation once per service run.
+- Sidebar sync reads the same local API (`GET /api/session` with cursor pagination and `GET /api/project`) plus `projects`, `sessionWorkEnabled`, and `sessionWorkIncludesPinned` from `settings.json`. If the local API is unavailable or protected by a UI password, the sync is skipped and logged once per error; board-created cards keep working. Live updates rely on the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms), so a closed board catches up on its next reconcile.
+- Auto-imported cards are flagged `imported` in state and may have an empty prompt. Their title, model, and agent are captured at import; later session renames or model switches do not rewrite the card.
+- Imported sessions map to board projects by OpenChamber's project list and `settings.json` project paths (worktrees map to their project root; chat directories map to Chats; unknown paths get a `path_<base64url>` project id).
 - `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
 - Session events are at-most-once and are not replayed after downtime. Reconciliation restores current busy/idle/waiting state, but a failure that happened while OpenChamber was down can appear as Finished.
 - A failed start can leave an unsent session if OpenChamber created it but failed before returning its ID. Retry start warns before trying again; the extension never retries by itself.
@@ -91,6 +95,7 @@ Per card:
 - `reviewReason`: `'needs-input' | 'finished' | 'failed' | null`
 - `startAttempt`: `{ id, state: 'starting' | 'failed' | 'interrupted', startedAt, endedAt?, error? } | null`
 - `createdAt`, `updatedAt`, `startedAt`, `doneAt`, `revision`
+- `imported: true` (only on cards auto-imported from OpenChamber's sidebar session state; omitted otherwise. Imported cards may have an empty prompt.)
 
 ## Service API
 
@@ -119,6 +124,7 @@ The service also calls OpenChamber through `createServiceHost({ env })`:
 - `setMark({ sessionId }, { icon: 'question-line', tone: 'warning', text: 'Needs input' } | null)`.
 - `emit('state-changed', { at })` — open panels reload `/state`.
 - `POST http://127.0.0.1:<desktopLocalPort>/api/openchamber/sessions/:sessionId/metadata` — marks a session done in OpenChamber's In work list (`{ patch: { openchamber: { work: { state: 'done', doneAt, suggestDoneAt: null } } }, directory? }`) when a card moves to Done, and for Done cards not yet marked when reconciling. `desktopLocalPort` is read from OpenChamber's `settings.json` (`OPENCHAMBER_DATA_DIR` overrides the data directory when set).
+- `GET http://127.0.0.1:<desktopLocalPort>/api/session?limit=200[&cursor=…]` and `GET /api/project` — read every OpenChamber session (metadata `openchamber.work`, archive/child state, projectID, title, directory, model, variant, agent) and the projectID → canonical path map during reconciliation to import/mirror In work and done sessions onto the board.
 
 ## Development
 
@@ -135,11 +141,11 @@ bun run verify        # all of the above in order
 Source layout:
 
 - `src/shared/domain.ts` — pure state machine, locking rules, event mapping, reconciliation mapping, stored-state validation.
-- `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile), `work.ts` (OpenChamber In work done marker), `http.ts` (loopback routes), `main.ts` (env + host client).
+- `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile, sidebar sync), `work.ts` (OpenChamber In work done marker), `sessions.ts` (OpenChamber session list reader and project mapping), `http.ts` (loopback routes), `main.ts` (env + host client).
 - `src/panel/` — `main.ts` (panel UI), `dom.ts` (DOM/menu helpers), `../panel/styles.css`, `../panel/index.html`.
 - `panel/` and `service/` hold the committed built bundles OpenChamber installs.
 - Panels run in a sandboxed iframe with `sandbox allow-scripts` and no `allow-forms`. Dialogs therefore use `<div role="dialog">` with button click handlers (and Enter handlers on single-line inputs), never native `<form>` submission.
-- `test/domain.test.ts`, `test/work.test.ts`, `test/defaults.test.ts`, `test/agents.test.ts` — unit tests.
+- `test/domain.test.ts`, `test/work.test.ts`, `test/sessions.test.ts`, `test/defaults.test.ts`, `test/agents.test.ts` — unit tests.
 - `scripts/smoke.ts` — end-to-end service smoke test (every route, failure, duplicate start, unlock restriction, restart persistence, mark restore, unreadable state guard).
 
 `.scratch/ui-harness/` is a local browser preview harness (ignored by Git) used to verify the panel against the built service; it is not part of the extension package.

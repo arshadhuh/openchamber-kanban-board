@@ -7,6 +7,7 @@ import {
   applyCardPatch,
   applyReconcileResults,
   applySessionEvent,
+  applySessionSync,
   applyTransition,
   beginRetryStart,
   beginStart,
@@ -24,9 +25,11 @@ import {
   type KanbanState,
   type SessionStatus,
   type StartPayload,
+  type SyncedSession,
 } from '../shared/domain.ts';
 import { readOpenChamberAgents } from './agents.ts';
 import { readOpenChamberDefaults, type OpenChamberDefaults } from './defaults.ts';
+import { readOpenChamberSyncedSessions } from './sessions.ts';
 import { StateStore, type Mutation } from './store.ts';
 import { createOpenChamberWorkMarker, type SessionWorkMarker } from './work.ts';
 
@@ -119,6 +122,7 @@ export type KanbanServiceOptions = {
   readDefaults?: () => Promise<OpenChamberDefaults>;
   readAgents?: () => Promise<string[]>;
   markSessionWorkDone?: SessionWorkMarker;
+  readSessions?: () => Promise<SyncedSession[]>;
 };
 
 export class KanbanService {
@@ -130,9 +134,11 @@ export class KanbanService {
   private readonly readDefaults: () => Promise<OpenChamberDefaults>;
   private readonly readAgents: () => Promise<string[]>;
   private readonly markSessionWorkDone: SessionWorkMarker;
+  private readonly readSessions: () => Promise<SyncedSession[]>;
 
   private readonly markedSessions = new Set<string>();
   private readonly workMarkedSessions = new Set<string>();
+  private lastSessionSyncError: string | null = null;
   private readonly effects = new Set<Promise<void>>();
   private effectChain: Promise<void> = Promise.resolve();
   private reconcileChain: Promise<unknown> = Promise.resolve();
@@ -147,6 +153,7 @@ export class KanbanService {
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
+    this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
   }
 
   async init(): Promise<{ interruptedIds: string[] }> {
@@ -355,6 +362,38 @@ export class KanbanService {
       throw new KanbanError('STATE_UNREADABLE', this.store.storageError, 409);
     }
 
+    const changedIds = new Set<string>();
+    let syncedSessions: SyncedSession[] | null = null;
+    try {
+      syncedSessions = await this.readSessions();
+      this.lastSessionSyncError = null;
+    } catch (error) {
+      const message = describeError(error);
+      if (message !== this.lastSessionSyncError) {
+        this.log(`Could not sync OpenChamber sessions: ${message}`);
+        this.lastSessionSyncError = message;
+      }
+    }
+
+    if (syncedSessions !== null) {
+      const sessions = syncedSessions;
+      const syncOutcome = await this.store.mutate((draft) => {
+        const applied = applySessionSync(draft, sessions, {
+          now: this.now(),
+          newId: () => this.newId(),
+        });
+        return { changed: applied.changed, value: applied };
+      });
+      for (const id of syncOutcome.value.changedIds) changedIds.add(id);
+
+      for (const session of sessions) {
+        const sessionId = session.sessionId.trim();
+        if (!sessionId) continue;
+        if (session.workState === 'done') this.workMarkedSessions.add(sessionId);
+        else this.workMarkedSessions.delete(sessionId);
+      }
+    }
+
     const snapshot = this.store.getState();
     const candidates = snapshot.cards
       .filter((card) => card.linkedSessionId !== null && (card.column === 'in-progress' || card.column === 'review'))
@@ -374,7 +413,6 @@ export class KanbanService {
     });
 
     const successful = checks.filter((check): check is CheckSuccess => check.status !== undefined);
-    let changedIds: string[] = [];
     if (successful.length > 0) {
       const outcome = await this.store.mutate((draft) => {
         const applied = applyReconcileResults(
@@ -384,7 +422,7 @@ export class KanbanService {
         );
         return { changed: applied.changed, value: applied.cardIds };
       });
-      changedIds = outcome.value;
+      for (const id of outcome.value) changedIds.add(id);
     }
 
     const current = this.store.getState();
@@ -418,11 +456,12 @@ export class KanbanService {
     // re-asserts desired marks (and retries any that failed earlier).
     this.schedulePublish(true);
 
+    const changedIdList = [...changedIds];
     return {
       ok: true,
       checked: candidates.length,
-      changed: changedIds.length,
-      changedIds,
+      changed: changedIdList.length,
+      changedIds: changedIdList,
       errors,
       notice,
     };

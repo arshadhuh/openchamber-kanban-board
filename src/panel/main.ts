@@ -4,6 +4,7 @@ import {
   type GuestLoadState,
   type GuestProject,
   type GuestProjectsSnapshot,
+  type GuestSessionsSnapshot,
   type HostReadyContext,
 } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
@@ -55,6 +56,13 @@ let projects: GuestProject[] = [];
 let projectsState: GuestLoadState = 'loading';
 let projectsError: string | null = null;
 let projectsUnsubscribe: (() => void) | null = null;
+
+const SESSION_SUBSCRIPTION_LIMIT = 24;
+let sessionUnsubscribes: Array<() => void> = [];
+let sessionProjectsKey = '';
+let sessionSubscriptionGeneration = 0;
+const sessionSignatures = new Map<string, string>();
+let sessionSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
 type OpenChamberDefaults = {
   model: string | null;
@@ -119,6 +127,7 @@ function agentLabel(agent: string | null): string {
 let refreshError: string | null = null;
 let boardNotice: string | null = null;
 let reconcileRunning = false;
+let reconcileQueued = false;
 let reconcileIssue: {
   tone: 'warning' | 'error';
   title: string;
@@ -310,6 +319,7 @@ function applyProjectsSnapshot(snapshot: GuestProjectsSnapshot): void {
   projects = Array.isArray(snapshot.projects) ? snapshot.projects : [];
   projectsError = snapshot.state === 'error' ? "Couldn't load projects from OpenChamber." : null;
   onProjectsChanged();
+  void ensureSessionSubscriptions();
 }
 
 function onProjectsChanged(): void {
@@ -342,6 +352,74 @@ async function setupProjectsSubscription(): Promise<void> {
     } catch (fallbackError) {
       projectsError = friendlyHostError(fallbackError, 'projects');
     }
+  }
+}
+
+function sessionSnapshotSignature(snapshot: GuestSessionsSnapshot): string {
+  const rows = snapshot.sessions
+    .filter((session) => session.parentId === null)
+    .map((session) => `${session.id}:${session.inWork === true ? 1 : 0}:${session.archivedAt ?? ''}:${session.activity}:${session.outcome ?? ''}`)
+    .sort();
+  return `${snapshot.projectId}|${rows.join(';')}`;
+}
+
+function scheduleSessionSyncReconcile(): void {
+  if (sessionSyncTimer !== null) clearTimeout(sessionSyncTimer);
+  sessionSyncTimer = setTimeout(() => {
+    sessionSyncTimer = null;
+    void runReconcile();
+  }, 500);
+}
+
+function handleSessionsSnapshot(projectId: string, snapshot: GuestSessionsSnapshot): void {
+  const signature = sessionSnapshotSignature(snapshot);
+  const previous = sessionSignatures.get(projectId);
+  sessionSignatures.set(projectId, signature);
+  if (previous === undefined) return;
+  if (previous !== signature) scheduleSessionSyncReconcile();
+}
+
+async function ensureSessionSubscriptions(): Promise<void> {
+  if (!mounted || projectsState !== 'ready') return;
+  const targets = projects
+    .filter((project) => project.id !== CHATS_SCOPE_ID)
+    .slice(0, SESSION_SUBSCRIPTION_LIMIT);
+  const key = targets.map((project) => project.id).sort().join('|');
+  if (key === sessionProjectsKey) return;
+  const previousKey = sessionProjectsKey;
+  sessionProjectsKey = key;
+  const generation = ++sessionSubscriptionGeneration;
+  const previousUnsubscribes = sessionUnsubscribes;
+  sessionUnsubscribes = [];
+  sessionSignatures.clear();
+  for (const unsubscribe of previousUnsubscribes) {
+    try {
+      unsubscribe();
+    } catch {
+      // The host may already have released the subscription.
+    }
+  }
+  for (const project of targets) {
+    if (generation !== sessionSubscriptionGeneration) return;
+    try {
+      const unsubscribe = await host.onSessions(project.id, (snapshot) => {
+        handleSessionsSnapshot(project.id, snapshot);
+      });
+      if (generation !== sessionSubscriptionGeneration) {
+        try {
+          unsubscribe();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      sessionUnsubscribes.push(unsubscribe);
+    } catch {
+      // Workspace subscriptions are best-effort; board still syncs on open.
+    }
+  }
+  if (generation === sessionSubscriptionGeneration && previousKey !== '' && previousKey !== key) {
+    scheduleSessionSyncReconcile();
   }
 }
 
@@ -424,7 +502,11 @@ type ReconcileReport = {
 };
 
 async function runReconcile(): Promise<void> {
-  if (reconcileRunning || board.status !== 'ready' || board.storageError) return;
+  if (board.status !== 'ready' || board.storageError) return;
+  if (reconcileRunning) {
+    reconcileQueued = true;
+    return;
+  }
   reconcileRunning = true;
   renderNotices();
   try {
@@ -451,6 +533,10 @@ async function runReconcile(): Promise<void> {
   } finally {
     reconcileRunning = false;
     renderNotices();
+    if (reconcileQueued) {
+      reconcileQueued = false;
+      void runReconcile();
+    }
   }
 }
 
@@ -1379,6 +1465,10 @@ function openEditorOverlay(): void {
   editor = e;
   editorFocusReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
+  const editCard = e.mode === 'edit' && e.cardId
+    ? board.state?.cards.find((entry) => entry.id === e.cardId) ?? null
+    : null;
+  const hidePrompt = Boolean(editCard?.imported);
   const titleEditable = e.column !== 'done';
   const promptEditable = e.column === 'draft';
   const projectEditable = e.column === 'draft' || e.column === 'ready';
@@ -1499,7 +1589,7 @@ function openEditorOverlay(): void {
   let variantSelect: HTMLSelectElement | null = null;
   let agentSelect: HTMLSelectElement | null = null;
 
-  const controls: HTMLElement[] = [promptField, projectField];
+  const controls: HTMLElement[] = hidePrompt ? [projectField] : [promptField, projectField];
 
   if (modelAgentEditable) {
     modelValue = h('span', { class: 'model-value' });
@@ -1628,9 +1718,6 @@ function openEditorOverlay(): void {
     icon('close', 15),
   );
 
-  const editCard = e.mode === 'edit' && e.cardId
-    ? board.state?.cards.find((entry) => entry.id === e.cardId) ?? null
-    : null;
   const failedStart = Boolean(editCard && isFailedOrInterruptedStart(editCard));
 
   let retryBtn: HTMLButtonElement | null = null;

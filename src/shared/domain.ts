@@ -89,6 +89,31 @@ export type Card = {
   startedAt: number | null;
   doneAt: number | null;
   revision: number;
+  /** True for cards mirrored in from OpenChamber's In work / Done session state. */
+  imported?: boolean;
+};
+
+export type SyncedSessionWorkState = 'open' | 'done';
+
+export type SyncedSession = {
+  sessionId: string;
+  title: string;
+  directory: string | null;
+  project: ProjectScope;
+  workState: SyncedSessionWorkState;
+  doneAt: number | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+  model: ModelRef | null;
+  variant: string | null;
+  agent: string | null;
+};
+
+export type SessionSyncResult = {
+  changed: boolean;
+  changedIds: string[];
+  createdIds: string[];
+  removedIds: string[];
 };
 
 export type KanbanState = {
@@ -798,6 +823,162 @@ export function applyReconcileResults(
   return { changed: changedIds.length > 0, cardIds: changedIds };
 }
 
+function importedTitle(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return 'Untitled session';
+  return trimmed.slice(0, TITLE_MAX);
+}
+
+function importedProject(value: unknown): ProjectScope {
+  try {
+    return cleanProject(value);
+  } catch {
+    return { ...CHATS_SCOPE };
+  }
+}
+
+function safeCleanModel(value: unknown): ModelRef | null {
+  try {
+    return cleanModel(value);
+  } catch {
+    return null;
+  }
+}
+
+function safeCleanVariant(value: unknown): string | null {
+  try {
+    return cleanVariant(value);
+  } catch {
+    return null;
+  }
+}
+
+function safeCleanAgent(value: unknown): string | null {
+  try {
+    return cleanAgent(value);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mirrors OpenChamber's sidebar session state onto the board:
+ * - In work (`open`) sessions become cards in Review (reconciliation then moves
+ *   busy ones to In Progress or waiting ones to Review · Needs input).
+ * - Marked-done (`done`) sessions become cards in Done.
+ * - Existing linked cards follow the same state (Done cards move back to
+ *   Review if their session re-enters In work).
+ * - Auto-imported cards whose session is no longer in In work or done are removed.
+ */
+export function applySessionSync(
+  state: KanbanState,
+  sessions: readonly SyncedSession[],
+  ctx: { now: number; newId: () => string },
+): SessionSyncResult {
+  const sessionsById = new Map<string, SyncedSession>();
+  for (const session of sessions) {
+    const id = typeof session.sessionId === 'string' ? session.sessionId.trim() : '';
+    if (!id || id.length > SESSION_ID_MAX) continue;
+    sessionsById.set(id, session);
+  }
+  const targetIds = new Set(sessionsById.keys());
+  const changedIds = new Set<string>();
+  const removedIds: string[] = [];
+  const createdIds: string[] = [];
+
+  const keptCards: Card[] = [];
+  for (const card of state.cards) {
+    if (card.imported && (card.linkedSessionId === null || !targetIds.has(card.linkedSessionId))) {
+      removedIds.push(card.id);
+      continue;
+    }
+    keptCards.push(card);
+  }
+  if (removedIds.length > 0) state.cards = keptCards;
+
+  for (const card of state.cards) {
+    if (card.linkedSessionId === null) continue;
+    const session = sessionsById.get(card.linkedSessionId);
+    if (!session) continue;
+    let changed = false;
+    const directory = session.directory && session.directory.length <= DIRECTORY_MAX ? session.directory : null;
+    if (directory !== null && card.linkedDirectory !== directory) {
+      card.linkedDirectory = directory;
+      changed = true;
+    }
+    const created = session.createdAt ?? ctx.now;
+    if (session.workState === 'done') {
+      if (card.column === 'review' || card.column === 'in-progress') {
+        card.column = 'done';
+        card.reviewReason = null;
+        card.startAttempt = null;
+        card.startedAt = card.startedAt ?? created;
+        card.linkedAt = card.linkedAt ?? created;
+        card.doneAt = session.doneAt ?? session.updatedAt ?? ctx.now;
+        changed = true;
+      }
+    } else if (card.column === 'done') {
+      card.column = 'review';
+      card.reviewReason = 'finished';
+      card.doneAt = null;
+      card.startAttempt = null;
+      card.startedAt = card.startedAt ?? created;
+      card.linkedAt = card.linkedAt ?? created;
+      changed = true;
+    }
+    if (changed) {
+      touch(card, ctx.now);
+      changedIds.add(card.id);
+    }
+  }
+
+  const ordered = [...sessionsById.values()].sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+  const newCards: Card[] = [];
+  for (const session of ordered) {
+    const sessionId = session.sessionId.trim();
+    if (state.cards.some((card) => card.linkedSessionId === sessionId) || newCards.some((card) => card.linkedSessionId === sessionId)) {
+      continue;
+    }
+    const created = session.createdAt ?? ctx.now;
+    const done = session.workState === 'done';
+    const directory = session.directory && session.directory.length <= DIRECTORY_MAX ? session.directory : null;
+    const card: Card = {
+      id: `card_${ctx.newId()}`,
+      title: importedTitle(session.title),
+      prompt: '',
+      column: done ? 'done' : 'review',
+      project: importedProject(session.project),
+      model: safeCleanModel(session.model),
+      variant: safeCleanVariant(session.variant),
+      agent: safeCleanAgent(session.agent),
+      linkedSessionId: sessionId,
+      linkedDirectory: directory,
+      linkedAt: created,
+      reviewReason: done ? null : 'finished',
+      startAttempt: null,
+      createdAt: created,
+      updatedAt: ctx.now,
+      startedAt: created,
+      doneAt: done ? (session.doneAt ?? session.updatedAt ?? ctx.now) : null,
+      revision: 1,
+      imported: true,
+    };
+    newCards.push(card);
+    createdIds.push(card.id);
+  }
+  if (newCards.length > 0) {
+    state.cards.unshift(...newCards);
+    for (const card of newCards) changedIds.add(card.id);
+  }
+  for (const id of removedIds) changedIds.add(id);
+  return {
+    changed: removedIds.length > 0 || createdIds.length > 0 || changedIds.size > 0,
+    changedIds: [...changedIds],
+    createdIds,
+    removedIds,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Stored state validation
 // ---------------------------------------------------------------------------
@@ -903,10 +1084,15 @@ function storedCard(value: unknown, index: number): Card {
   const title = rawTitle.trim();
   if (cardColumn !== 'draft' && !title) fail(`${where}.title cannot be empty outside Draft.`);
 
+  if (value.imported !== undefined && typeof value.imported !== 'boolean') {
+    fail(`${where}.imported must be true or false.`);
+  }
+  const imported = value.imported === true;
+
   const rawPrompt = value.prompt;
   if (typeof rawPrompt !== 'string') fail(`${where}.prompt must be text.`);
   if (rawPrompt.length > PROMPT_MAX) fail(`${where}.prompt is too long.`);
-  if (cardColumn !== 'draft' && !rawPrompt.trim()) fail(`${where}.prompt cannot be empty outside Draft.`);
+  if (cardColumn !== 'draft' && !imported && !rawPrompt.trim()) fail(`${where}.prompt cannot be empty outside Draft.`);
 
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
@@ -996,6 +1182,7 @@ function storedCard(value: unknown, index: number): Card {
     startedAt,
     doneAt,
     revision,
+    ...(imported ? { imported: true } : {}),
   };
 }
 
