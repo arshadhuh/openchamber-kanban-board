@@ -247,27 +247,24 @@ textarea {
   flex: 1 1 auto;
   min-height: 0;
   min-width: 0;
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(232px, 1fr);
-  align-items: stretch;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   padding: 10px 10px 12px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scroll-snap-type: x proximity;
+  overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--kb-muted) 45%, transparent) transparent;
 }
 
 .column {
   --col-dot: var(--kb-muted);
+  flex: none;
+  width: 100%;
   min-width: 0;
-  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  scroll-snap-align: start;
   border: 1px solid var(--kb-border);
   border-radius: calc(var(--kb-radius) + 2px);
   background: color-mix(in srgb, var(--kb-elevated) 58%, var(--kb-bg));
@@ -337,24 +334,22 @@ textarea {
 }
 
 .column-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  overflow-x: hidden;
-  display: flex;
-  flex-direction: column;
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(232px, 1fr));
+  align-items: start;
   gap: 8px;
   padding: 8px;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--kb-muted) 40%, transparent) transparent;
 }
 
 .column-empty {
-  margin: auto 2px;
-  padding: 14px 8px;
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 12px 8px;
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: center;
   gap: 9px;
   text-align: center;
   color: var(--kb-muted);
@@ -1242,7 +1237,6 @@ button.chip:disabled {
   .board {
     padding: 9px 10px 11px;
     gap: 8px;
-    grid-auto-columns: minmax(232px, 1fr);
   }
 
   .notices {
