@@ -12,6 +12,10 @@ import { applyHostReady } from '@openchamber/sdk/ui';
 
 import {
   AGENT_MAX,
+  ATTACHMENTS_MAX,
+  ATTACHMENTS_TOTAL_MAX_BYTES,
+  ATTACHMENT_FILENAME_MAX,
+  ATTACHMENT_MAX_BYTES,
   CHATS_SCOPE,
   CHATS_SCOPE_ID,
   COLUMN_LABELS,
@@ -19,8 +23,11 @@ import {
   PROMPT_MAX,
   REVIEW_REASON_LABELS,
   TITLE_MAX,
+  cleanAttachmentFilename,
+  cleanAttachmentMimeType,
   readyProblems,
   type Card as KanbanCard,
+  type CardAttachment,
   type Column,
   type KanbanState,
   type ModelRef,
@@ -407,12 +414,20 @@ function sessionSnapshotSignature(snapshot: GuestSessionsSnapshot): string {
   return `${snapshot.projectId}|${rows.join(';')}`;
 }
 
+function hasStartingCard(): boolean {
+  return Boolean(board.state?.cards.some((card) => card.startAttempt?.state === 'starting'));
+}
+
 function scheduleSessionSyncReconcile(): void {
   if (sessionSyncTimer !== null) clearTimeout(sessionSyncTimer);
   sessionSyncTimer = setTimeout(() => {
     sessionSyncTimer = null;
+    if (hasStartingCard()) {
+      scheduleSessionSyncReconcile();
+      return;
+    }
     void runReconcile();
-  }, 500);
+  }, hasStartingCard() ? 1000 : 500);
 }
 
 function handleSessionsSnapshot(projectId: string, snapshot: GuestSessionsSnapshot): void {
@@ -512,6 +527,7 @@ async function fetchStateOnce(): Promise<void> {
     }
   }
   afterStateChanged();
+  pruneAttachmentPreviewCache();
   renderAll();
 }
 
@@ -547,6 +563,14 @@ type ReconcileReport = {
 
 async function runReconcile(): Promise<void> {
   if (board.status !== 'ready' || board.storageError) return;
+  // A session created for a Starting card is not linked until its prompt has
+  // been sent (especially when attachments take a moment). Reconciling now
+  // would import that session as a second Review card; wait for the start to
+  // settle, then sync.
+  if (hasStartingCard()) {
+    scheduleSessionSyncReconcile();
+    return;
+  }
   if (reconcileRunning) {
     reconcileQueued = true;
     return;
@@ -1183,6 +1207,20 @@ function renderCard(card: KanbanCard): HTMLElement {
   });
 
   const chipRow = h('div', { class: 'chip-row' }, renderProjectChip(card, busy));
+  const attachmentCount = card.attachments?.length ?? 0;
+  if (attachmentCount > 0) {
+    chipRow.append(
+      h(
+        'span',
+        {
+          class: 'chip card-attachment-chip',
+          title: (card.attachments ?? []).map((attachment) => attachment.filename).join(', '),
+        },
+        icon('attachment', 11),
+        h('span', { class: 'chip-label', text: `${attachmentCount} ${attachmentCount === 1 ? 'file' : 'files'}` }),
+      ),
+    );
+  }
 
   const parts: Array<Node | null> = [title, chipRow];
 
@@ -1441,11 +1479,23 @@ async function handleNewCardClick(): Promise<void> {
 type EditorErrors = {
   title?: string;
   prompt?: string;
+  attachments?: string;
   project?: string;
   model?: string;
   variant?: string;
   agent?: string;
   form?: string;
+};
+
+type EditorAttachment = {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  pending: boolean;
+  data?: Uint8Array<ArrayBuffer>;
+  /** Object URL created from the local File before it has been uploaded. */
+  previewUrl?: string;
 };
 
 type EditorState = {
@@ -1461,6 +1511,7 @@ type EditorState = {
     model: ModelRef | null;
     variant: string | null;
     agent: string | null;
+    attachments: CardAttachment[];
   };
   title: string;
   prompt: string;
@@ -1468,6 +1519,9 @@ type EditorState = {
   model: ModelRef | null;
   variant: string | null;
   agent: string;
+  attachments: EditorAttachment[];
+  removedAttachmentIds: string[];
+  attachmentBusy: boolean;
   errors: EditorErrors;
   conflict: boolean;
   saving: boolean;
@@ -1481,6 +1535,10 @@ type EditorView = {
   dialog: HTMLDivElement;
   titleInput: HTMLInputElement;
   promptInput: HTMLTextAreaElement;
+  attachmentsList: HTMLDivElement | null;
+  attachBtn: HTMLButtonElement | null;
+  attachInput: HTMLInputElement | null;
+  attachmentsSignature: string;
   projectSelect: HTMLSelectElement;
   modelValue: HTMLElement | null;
   chooseModelBtn: HTMLButtonElement | null;
@@ -1532,6 +1590,37 @@ let dictationNotice: { tone: 'info' | 'error'; text: string } | null = null;
 
 const MAX_DICTATION_MS = 120_000;
 const MIN_DICTATION_MS = 250;
+
+const PREVIEWABLE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
+const ATTACHMENT_EXTENSION_BY_MIME: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'image/avif': '.avif',
+  'image/svg+xml': '.svg',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'application/json': '.json',
+};
+const ATTACHMENT_MIME_BY_EXTENSION: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  md: 'text/markdown',
+  json: 'application/json',
+};
+const ATTACHMENT_FALLBACK_UPLOAD_MAX_BYTES = 32 * 1024;
+const ATTACHMENT_PREVIEW_JSON_MAX_BYTES = 5 * 1024 * 1024;
+const attachmentPreviewCache = new Map<string, string>();
+let localAttachmentCounter = 0;
 
 function normalizeAgent(value: string): string | null {
   const trimmed = value.trim();
@@ -1604,6 +1693,510 @@ function fillProjectSelect(select: HTMLSelectElement, selected: ProjectScope, di
   select.disabled = disabled;
 }
 
+// ---------------------------------------------------------------------------
+// Prompt attachments
+// ---------------------------------------------------------------------------
+
+function editorAttachmentsFromCard(card: Pick<KanbanCard, 'attachments'>): EditorAttachment[] {
+  return (card.attachments ?? []).map((attachment) => ({ ...attachment, pending: false }));
+}
+
+function isPreviewableAttachmentType(mimeType: string): boolean {
+  return PREVIEWABLE_IMAGE_TYPES.has(mimeType);
+}
+
+function formatAttachmentSize(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${Math.max(1, Math.round(size / 1024))} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function attachmentMimeForFile(file: File): string {
+  const extension = file.name.includes('.') ? file.name.split('.').pop()?.toLowerCase() ?? '' : '';
+  const fallback = ATTACHMENT_MIME_BY_EXTENSION[extension] ?? 'application/octet-stream';
+  try {
+    return cleanAttachmentMimeType(file.type.trim() || fallback);
+  } catch {
+    return fallback;
+  }
+}
+
+function incomingAttachmentFilename(file: File, mimeType: string): string {
+  const fallback = mimeType.startsWith('image/') ? 'image' : 'attachment';
+  let name: string;
+  try {
+    name = cleanAttachmentFilename(file.name || fallback, fallback);
+  } catch {
+    name = fallback;
+  }
+  const extension = ATTACHMENT_EXTENSION_BY_MIME[mimeType];
+  if (extension && !/\.[A-Za-z0-9]{1,12}$/.test(name)) {
+    const maxBase = Math.max(1, ATTACHMENT_FILENAME_MAX - extension.length);
+    name = `${name.slice(0, maxBase).trimEnd()}${extension}`;
+  }
+  return name;
+}
+
+function uniqueAttachmentFilename(desired: string, existingNames: Set<string>): string {
+  const dot = desired.lastIndexOf('.');
+  const extension = dot > 0 ? desired.slice(dot) : '';
+  const base = dot > 0 ? desired.slice(0, dot) : desired;
+  let candidate = desired;
+  let suffixNumber = 2;
+  while (existingNames.has(candidate.toLowerCase())) {
+    const suffix = `-${suffixNumber}`;
+    const maxBase = Math.max(1, ATTACHMENT_FILENAME_MAX - extension.length - suffix.length);
+    candidate = `${base.slice(0, maxBase).trimEnd()}${suffix}${extension}`;
+    suffixNumber += 1;
+  }
+  return candidate;
+}
+
+function dropAttachmentPreview(attachmentId: string): void {
+  const url = attachmentPreviewCache.get(attachmentId);
+  if (!url) return;
+  attachmentPreviewCache.delete(attachmentId);
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+}
+
+function releaseEditorPendingPreviews(e: EditorState | null): void {
+  if (!e) return;
+  for (const attachment of e.attachments) {
+    if (attachment.pending && attachment.previewUrl) {
+      URL.revokeObjectURL(attachment.previewUrl);
+      attachment.previewUrl = undefined;
+    }
+  }
+}
+
+function pruneAttachmentPreviewCache(): void {
+  const live = new Set<string>();
+  for (const card of board.state?.cards ?? []) {
+    for (const attachment of card.attachments ?? []) live.add(attachment.id);
+  }
+  for (const attachment of editor?.attachments ?? []) {
+    if (!attachment.pending) live.add(attachment.id);
+  }
+  for (const id of [...attachmentPreviewCache.keys()]) {
+    if (!live.has(id)) dropAttachmentPreview(id);
+  }
+}
+
+function attachmentPreviewSrc(attachment: Pick<EditorAttachment, 'id' | 'pending' | 'previewUrl'>): string | null {
+  if (attachment.pending && attachment.previewUrl) return attachment.previewUrl;
+  return attachmentPreviewCache.get(attachment.id) ?? null;
+}
+
+async function loadAttachmentPreview(attachment: Pick<CardAttachment, 'id' | 'mimeType' | 'size'>): Promise<string | null> {
+  if (!isPreviewableAttachmentType(attachment.mimeType)) return null;
+  const cached = attachmentPreviewCache.get(attachment.id);
+  if (cached) return cached;
+
+  let url: string | null = null;
+  if (hostReady?.features?.serviceBytes === true) {
+    try {
+      const response = await host.serviceRequest({
+        method: 'GET',
+        path: `/attachments/${encodeURIComponent(attachment.id)}/content`,
+        responseType: 'bytes',
+      });
+      if (response.status >= 200 && response.status < 300) {
+        const copy = new Uint8Array(response.bytes.byteLength);
+        copy.set(response.bytes);
+        url = URL.createObjectURL(new Blob([copy], { type: attachment.mimeType }));
+      }
+    } catch {
+      url = null;
+    }
+  }
+  if (!url && attachment.size <= ATTACHMENT_PREVIEW_JSON_MAX_BYTES) {
+    try {
+      const result = await api<{ dataUrl: string }>('GET', `/attachments/${encodeURIComponent(attachment.id)}`);
+      if (typeof result.dataUrl === 'string' && result.dataUrl.startsWith('data:image/')) url = result.dataUrl;
+    } catch {
+      url = null;
+    }
+  }
+  if (!url) return null;
+
+  const stillNeeded =
+    Boolean(board.state?.cards.some((card) => card.attachments?.some((entry) => entry.id === attachment.id)))
+    || Boolean(editor?.attachments.some((entry) => !entry.pending && entry.id === attachment.id));
+  if (!stillNeeded) {
+    if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    return null;
+  }
+  const existing = attachmentPreviewCache.get(attachment.id);
+  if (existing) {
+    if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+    return existing;
+  }
+  attachmentPreviewCache.set(attachment.id, url);
+  return url;
+}
+
+function editorAttachmentsSignature(e: EditorState): string {
+  const editable = e.column === 'draft' && !e.closing ? '1' : '0';
+  return `${editable}|${e.attachments.map((attachment) => `${attachment.id}:${attachment.filename}:${attachment.size}:${attachment.pending ? 'p' : 's'}:${attachmentPreviewSrc(attachment) ? '1' : '0'}`).join(',')}`;
+}
+
+function renderEditorAttachments(): void {
+  if (!editor || !editorView) return;
+  const e = editor;
+  const view = editorView;
+  const list = view.attachmentsList;
+  if (!list) return;
+  const signature = editorAttachmentsSignature(e);
+  if (view.attachmentsSignature === signature) return;
+  view.attachmentsSignature = signature;
+  clear(list);
+  list.hidden = e.attachments.length === 0;
+  const editable = e.column === 'draft' && !e.closing;
+
+  for (const attachment of e.attachments) {
+    const image = isPreviewableAttachmentType(attachment.mimeType);
+    const item = h('div', {
+      class: `attachment-item${image ? ' is-image' : ' is-file'}${attachment.pending ? ' is-pending' : ''}`,
+      role: 'listitem',
+      'data-attachment-id': attachment.id,
+    });
+
+    if (image) {
+      const img = h('img', {
+        class: 'attachment-thumb',
+        alt: attachment.filename,
+        title: attachment.filename,
+        draggable: false,
+        hidden: true,
+      });
+      const placeholder = h('span', { class: 'attachment-thumb-placeholder', 'aria-hidden': 'true' }, icon('attachment', 16));
+      const thumbWrap = h('span', { class: 'attachment-thumb-wrap' }, img, placeholder);
+      const src = attachmentPreviewSrc(attachment);
+      if (src) {
+        img.src = src;
+        img.hidden = false;
+        placeholder.hidden = true;
+      } else if (!attachment.pending) {
+        void loadAttachmentPreview(attachment).then((url) => {
+          if (!url) return;
+          img.src = url;
+          img.hidden = false;
+          placeholder.hidden = true;
+        });
+      }
+      item.append(thumbWrap);
+    } else {
+      item.append(h('span', { class: 'attachment-file-icon', 'aria-hidden': 'true' }, icon('file', 15)));
+    }
+
+    item.append(
+      h(
+        'span',
+        { class: 'attachment-info' },
+        h('span', { class: 'attachment-name', text: attachment.filename, title: attachment.filename }),
+        h('span', {
+          class: 'attachment-size',
+          text: attachment.pending ? `${formatAttachmentSize(attachment.size)} - Saving...` : formatAttachmentSize(attachment.size),
+        }),
+      ),
+    );
+
+    if (editable) {
+      item.append(
+        h(
+          'button',
+          {
+            class: 'attachment-remove',
+            type: 'button',
+            title: 'Remove attachment',
+            'aria-label': `Remove attachment ${attachment.filename}`,
+            onClick: () => removeEditorAttachment(attachment.id),
+          },
+          icon('close', 11),
+        ),
+      );
+    }
+    list.append(item);
+  }
+}
+
+function syncAttachmentDom(): void {
+  if (!editorView) return;
+  const view = editorView;
+  const e = editor;
+  if (view.attachBtn) {
+    const canAttach = Boolean(e && e.column === 'draft' && !e.closing && !e.pickingModel && !e.attachmentBusy);
+    view.attachBtn.disabled = !canAttach;
+    view.attachBtn.title = e?.attachmentBusy
+      ? 'Reading attachments...'
+      : 'Attach files to the prompt (you can also paste images)';
+    view.attachBtn.setAttribute('aria-label', 'Attach files');
+    clear(view.attachBtn);
+    if (e?.attachmentBusy) {
+      view.attachBtn.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }), h('span', { text: 'Attaching...' }));
+    } else {
+      view.attachBtn.append(icon('attachment', 13), h('span', { text: 'Attach' }));
+    }
+  }
+  if (view.attachInput) {
+    view.attachInput.disabled = !e || e.column !== 'draft' || e.closing || e.attachmentBusy;
+  }
+  renderEditorAttachments();
+}
+
+function removeAttachmentMarkerFromPrompt(owner: EditorState, filename: string): void {
+  const marker = `[${filename}]`;
+  const index = owner.prompt.indexOf(marker);
+  if (index < 0) return;
+  let before = owner.prompt.slice(0, index);
+  let after = owner.prompt.slice(index + marker.length);
+  if (before.endsWith(' ') && (after.length === 0 || after.startsWith(' ') || after.startsWith('\n'))) {
+    before = before.slice(0, -1);
+  } else if (after.startsWith(' ') && (before.length === 0 || before.endsWith('\n'))) {
+    after = after.slice(1);
+  }
+  owner.prompt = before + after;
+  const input = editorView?.promptInput;
+  if (input) input.value = owner.prompt;
+  clearEditorFieldError('prompt');
+}
+
+function removeEditorAttachment(attachmentId: string): void {
+  const owner = editor;
+  if (!owner || owner.column !== 'draft' || owner.closing) return;
+  const index = owner.attachments.findIndex((attachment) => attachment.id === attachmentId);
+  if (index < 0) return;
+  const [removed] = owner.attachments.splice(index, 1);
+  if (!removed) return;
+  if (removed.pending) {
+    if (removed.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+  } else {
+    owner.removedAttachmentIds.push(removed.id);
+    dropAttachmentPreview(removed.id);
+  }
+  removeAttachmentMarkerFromPrompt(owner, removed.filename);
+  clearEditorFieldError('attachments');
+  scheduleEditorSave(0);
+  syncEditorDom();
+}
+
+function insertPromptTextAtSelection(
+  owner: EditorState,
+  rawText: string,
+  start: number,
+  end: number,
+): { ok: boolean; changed: boolean; message?: string } {
+  const view = editorView;
+  if (editor !== owner || !view || owner.column !== 'draft' || owner.closing) {
+    return { ok: false, changed: false, message: 'The prompt is no longer editable.' };
+  }
+  const input = view.promptInput;
+  const current = owner.prompt;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > current.length) {
+    start = current.length;
+    end = current.length;
+  }
+  const insertion = rawText.trim();
+  if (!insertion) return { ok: true, changed: false };
+  const before = current.slice(0, start);
+  const after = current.slice(end);
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const trail = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+  const available = PROMPT_MAX - before.length - after.length;
+  if (available <= 0) return { ok: false, changed: false, message: 'The prompt is full.' };
+  let inserted = `${lead}${insertion}${trail}`;
+  if (inserted.length > available) {
+    inserted = inserted.slice(0, available).trimEnd();
+    if (!inserted.trim()) return { ok: false, changed: false, message: 'The prompt is full.' };
+  }
+  const next = before + inserted + after;
+  owner.prompt = next;
+  input.value = next;
+  const caret = before.length + inserted.length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  clearEditorFieldError('prompt');
+  return { ok: true, changed: true };
+}
+
+function pastedImageFiles(clipboard: DataTransfer): File[] {
+  const found = new Map<string, File>();
+  const add = (file: File | null): void => {
+    if (!file || !file.type.startsWith('image/')) return;
+    const key = `${file.name}-${file.size}`;
+    if (!found.has(key)) found.set(key, file);
+  };
+  for (const file of Array.from(clipboard.files ?? [])) add(file);
+  for (const item of Array.from(clipboard.items ?? [])) {
+    if (item.kind === 'file') add(item.getAsFile());
+  }
+  return [...found.values()];
+}
+
+function handlePromptPaste(event: ClipboardEvent): void {
+  const owner = editor;
+  if (!owner || owner.column !== 'draft' || owner.closing) return;
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  const images = pastedImageFiles(clipboard);
+  if (images.length === 0) return;
+  event.preventDefault();
+  const input = editorView?.promptInput;
+  const start = input ? input.selectionStart : owner.prompt.length;
+  const end = input ? input.selectionEnd : owner.prompt.length;
+  const pastedText = clipboard.getData('text/plain') ?? '';
+  void addAttachmentFiles(images, { pasteText: pastedText, start, end });
+}
+
+async function addAttachmentFiles(
+  files: File[],
+  options: { pasteText?: string; start?: number; end?: number } = {},
+): Promise<void> {
+  const owner = editor;
+  if (!owner || owner.column !== 'draft' || owner.closing || files.length === 0) return;
+  const input = editorView?.promptInput;
+  const start = options.start ?? input?.selectionStart ?? owner.prompt.length;
+  const end = options.end ?? input?.selectionEnd ?? owner.prompt.length;
+
+  owner.attachmentBusy = true;
+  owner.errors.attachments = undefined;
+  syncEditorDom();
+
+  const existingNames = new Set(owner.attachments.map((attachment) => attachment.filename.toLowerCase()));
+  let count = owner.attachments.length;
+  let totalSize = owner.attachments.reduce((sum, attachment) => sum + attachment.size, 0);
+  const problems: string[] = [];
+  const accepted: Array<{
+    filename: string;
+    mimeType: string;
+    size: number;
+    data: Uint8Array<ArrayBuffer>;
+    previewUrl?: string;
+  }> = [];
+
+  try {
+    for (const file of files) {
+      if (count >= ATTACHMENTS_MAX) {
+        problems.push(`A card can have at most ${ATTACHMENTS_MAX} attachments.`);
+        break;
+      }
+      const mimeType = attachmentMimeForFile(file);
+      const filename = uniqueAttachmentFilename(incomingAttachmentFilename(file, mimeType), existingNames);
+      if (file.size <= 0) {
+        problems.push(`${filename} is empty and was not attached.`);
+        continue;
+      }
+      if (file.size > ATTACHMENT_MAX_BYTES) {
+        problems.push(`${filename} is too large (max ${ATTACHMENT_MAX_BYTES / (1024 * 1024)} MB).`);
+        continue;
+      }
+      if (totalSize + file.size > ATTACHMENTS_TOTAL_MAX_BYTES) {
+        problems.push(`Attachments can total at most ${ATTACHMENTS_TOTAL_MAX_BYTES / (1024 * 1024)} MB per card.`);
+        continue;
+      }
+      let data: Uint8Array<ArrayBuffer>;
+      try {
+        data = new Uint8Array(await file.arrayBuffer());
+      } catch {
+        problems.push(`${filename} could not be read.`);
+        continue;
+      }
+      if (editor !== owner || owner.closing) {
+        for (const entry of accepted) if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+        return;
+      }
+      existingNames.add(filename.toLowerCase());
+      count += 1;
+      totalSize += file.size;
+      const previewUrl = isPreviewableAttachmentType(mimeType) ? URL.createObjectURL(file) : undefined;
+      accepted.push({ filename, mimeType, size: file.size, data, ...(previewUrl ? { previewUrl } : {}) });
+    }
+  } finally {
+    if (editor === owner) owner.attachmentBusy = false;
+  }
+
+  if (editor !== owner || owner.closing) {
+    for (const entry of accepted) if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+    return;
+  }
+  if (accepted.length === 0) {
+    owner.errors.attachments = problems.join(' ');
+    syncEditorDom();
+    return;
+  }
+
+  const markers = accepted.map((entry) => `[${entry.filename}]`).join(' ');
+  const pastedText = options.pasteText?.trim() ?? '';
+  const insertion = pastedText && markers ? `${pastedText}\n${markers}` : (markers || pastedText);
+  const inserted = insertPromptTextAtSelection(owner, insertion, start, end);
+  if (!inserted.ok) {
+    for (const entry of accepted) if (entry.previewUrl) URL.revokeObjectURL(entry.previewUrl);
+    owner.errors.attachments = inserted.message ?? 'The prompt is full.';
+    syncEditorDom();
+    return;
+  }
+
+  for (const entry of accepted) {
+    localAttachmentCounter += 1;
+    owner.attachments.push({
+      id: `local_${Date.now()}_${localAttachmentCounter}`,
+      filename: entry.filename,
+      mimeType: entry.mimeType,
+      size: entry.size,
+      pending: true,
+      data: entry.data,
+      ...(entry.previewUrl ? { previewUrl: entry.previewUrl } : {}),
+    });
+  }
+  owner.errors.attachments = problems.length > 0 ? problems.join(' ') : undefined;
+  syncEditorDom();
+  scheduleEditorSave(0);
+}
+
+async function uploadEditorAttachment(
+  e: EditorState,
+  attachment: EditorAttachment,
+): Promise<{ card: KanbanCard; attachment: CardAttachment }> {
+  if (e.cardId === null || e.expectedRevision === null) throw new Error('This card is not ready for attachments yet.');
+  if (!attachment.pending || !attachment.data) throw new Error('Attachment data is missing. Remove it and attach it again.');
+  const cardPath = `/cards/${encodeURIComponent(e.cardId)}/attachments`;
+  if (hostReady?.features?.serviceBytes === true) {
+    let response;
+    try {
+      response = await host.serviceRequest({
+        method: 'POST',
+        path: cardPath,
+        query: {
+          filename: attachment.filename,
+          mimeType: attachment.mimeType,
+          expectedRevision: String(e.expectedRevision),
+        },
+        bytes: attachment.data,
+      });
+    } catch (error) {
+      throw new ApiError(friendlyHostError(error, 'service'), 0, error instanceof HostRequestError ? error.code : 'HOST_ERROR');
+    }
+    const result = parseServiceResponse<{ card: KanbanCard; attachment: CardAttachment }>(response as { status: number; body: string });
+    if (!result.card || !result.attachment) {
+      throw new ApiError('The Kanban service returned an invalid attachment response.', 500, 'INVALID_RESPONSE');
+    }
+    return result;
+  }
+  if (attachment.data.byteLength > ATTACHMENT_FALLBACK_UPLOAD_MAX_BYTES) {
+    throw new ApiError(
+      'This OpenChamber cannot upload attachments larger than 32 KB. Update OpenChamber or choose a smaller file.',
+      413,
+      'ATTACHMENT_UPLOAD_UNSUPPORTED',
+    );
+  }
+  return api<{ card: KanbanCard; attachment: CardAttachment }>('POST', cardPath, {
+    filename: attachment.filename,
+    mimeType: attachment.mimeType,
+    expectedRevision: e.expectedRevision,
+    dataBase64: bytesToBase64(attachment.data),
+  });
+}
+
 function openNewCardEditor(): void {
   const project = defaultProjectForNewCard();
   const base = {
@@ -1614,6 +2207,7 @@ function openNewCardEditor(): void {
     model: null,
     variant: null,
     agent: null,
+    attachments: [],
   };
   editor = {
     mode: 'create',
@@ -1627,6 +2221,9 @@ function openNewCardEditor(): void {
     model: null,
     variant: null,
     agent: '',
+    attachments: [],
+    removedAttachmentIds: [],
+    attachmentBusy: false,
     errors: {},
     conflict: false,
     saving: false,
@@ -1655,6 +2252,12 @@ function openEditorForEdit(cardId: string): void {
       model: card.model ? { ...card.model } : null,
       variant: card.variant,
       agent: card.agent,
+      attachments: editorAttachmentsFromCard(card).map((attachment) => ({
+        id: attachment.id,
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+      })),
     },
     title: card.title,
     prompt: card.prompt,
@@ -1662,6 +2265,9 @@ function openEditorForEdit(cardId: string): void {
     model: card.model ? { ...card.model } : null,
     variant: card.variant,
     agent: card.agent ?? '',
+    attachments: editorAttachmentsFromCard(card),
+    removedAttachmentIds: [],
+    attachmentBusy: false,
     errors: {},
     conflict: false,
     saving: false,
@@ -1746,6 +2352,7 @@ function openEditorOverlay(): void {
     placeholder: 'Describe the task, context, and what done looks like…',
     readOnly: !promptEditable,
     spellcheck: true,
+    onPaste: (event) => handlePromptPaste(event),
     onInput: (event) => {
       if (!editor || editor.column !== 'draft') return;
       editor.prompt = (event.target as HTMLTextAreaElement).value;
@@ -1769,6 +2376,9 @@ function openEditorOverlay(): void {
         h('span', { text: lockedPromptText }),
       )
     : null;
+  const attachmentsList = hidePrompt
+    ? null
+    : h('div', { class: 'attachment-list', role: 'list', 'aria-label': 'Attachments', hidden: true });
   const promptField = registerField(
     'prompt',
     h(
@@ -1776,16 +2386,48 @@ function openEditorOverlay(): void {
       { class: 'field' },
       h('label', { class: 'field-label', htmlFor: 'kb-prompt', text: 'Prompt' }),
       promptInput,
+      attachmentsList,
       makeError('prompt'),
+      makeError('attachments'),
       promptHelp,
     ),
   );
 
-  // Dictation sits below the prompt when the prompt can receive text.
+  // Attach and Dictate sit below the prompt when the prompt can receive input.
+  let attachBtn: HTMLButtonElement | null = null;
+  let attachInput: HTMLInputElement | null = null;
   let dictationBtn: HTMLButtonElement | null = null;
   let dictationStatus: HTMLSpanElement | null = null;
   let dictationRow: HTMLDivElement | null = null;
   if (!hidePrompt && promptEditable) {
+    attachInput = h('input', {
+      class: 'attachment-input',
+      type: 'file',
+      multiple: true,
+      hidden: true,
+      tabIndex: -1,
+      'aria-hidden': 'true',
+      onChange: (event) => {
+        const input = event.target as HTMLInputElement;
+        const files = Array.from(input.files ?? []);
+        input.value = '';
+        void addAttachmentFiles(files);
+      },
+    });
+    attachBtn = h(
+      'button',
+      {
+        class: 'btn btn-sm btn-secondary attach-btn',
+        type: 'button',
+        onClick: () => {
+          if (!editor || editor.column !== 'draft' || editor.closing || editor.attachmentBusy || !attachInput) return;
+          attachInput.value = '';
+          attachInput.click();
+        },
+      },
+      icon('attachment', 13),
+      h('span', { text: 'Attach' }),
+    );
     dictationBtn = h(
       'button',
       {
@@ -1797,7 +2439,7 @@ function openEditorOverlay(): void {
       h('span', { text: 'Dictate' }),
     );
     dictationStatus = h('span', { class: 'dictation-status', role: 'status', 'aria-live': 'polite' });
-    dictationRow = h('div', { class: 'dictation-row' }, dictationBtn, dictationStatus);
+    dictationRow = h('div', { class: 'dictation-row prompt-tools-row' }, attachBtn, attachInput, dictationBtn, dictationStatus);
   }
 
   // Project
@@ -2099,6 +2741,10 @@ function openEditorOverlay(): void {
     dialog,
     titleInput,
     promptInput,
+    attachmentsList,
+    attachBtn,
+    attachInput,
+    attachmentsSignature: '',
     projectSelect,
     modelValue,
     chooseModelBtn,
@@ -2125,6 +2771,7 @@ function openEditorOverlay(): void {
 
 function closeEditorOverlay(restoreFocus = true): void {
   cancelDictation();
+  releaseEditorPendingPreviews(editor);
   if (editor && editor.saveTimer !== null) {
     window.clearTimeout(editor.saveTimer);
     editor.saveTimer = null;
@@ -2171,7 +2818,7 @@ function clearEditorFieldError(field: keyof EditorErrors): void {
 function refreshEditorErrors(): void {
   if (!editor || !editorView) return;
   const view = editorView;
-  for (const field of ['title', 'prompt', 'project', 'model', 'variant', 'agent'] as const) {
+  for (const field of ['title', 'prompt', 'attachments', 'project', 'model', 'variant', 'agent'] as const) {
     let message = editor.errors[field];
     if (field === 'project' && message === undefined && isProjectUnavailable(editor.project.id)) {
       message = 'This project is no longer available. Choose another project.';
@@ -2251,6 +2898,7 @@ function syncEditorDom(): void {
     if (actionBtn) actionBtn.disabled = e.saving || e.pickingModel || locked;
   }
   syncDictationDom();
+  syncAttachmentDom();
   refreshEditorErrors();
 }
 
@@ -2328,6 +2976,7 @@ async function reloadEditorLatest(): Promise<void> {
   }
   const project = { ...card.project };
   cancelDictation();
+  releaseEditorPendingPreviews(editor);
   editor = {
     mode: 'edit',
     cardId: card.id,
@@ -2341,6 +2990,12 @@ async function reloadEditorLatest(): Promise<void> {
       model: card.model ? { ...card.model } : null,
       variant: card.variant,
       agent: card.agent,
+      attachments: editorAttachmentsFromCard(card).map((attachment) => ({
+        id: attachment.id,
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+      })),
     },
     title: card.title,
     prompt: card.prompt,
@@ -2348,6 +3003,9 @@ async function reloadEditorLatest(): Promise<void> {
     model: card.model ? { ...card.model } : null,
     variant: card.variant,
     agent: card.agent ?? '',
+    attachments: editorAttachmentsFromCard(card),
+    removedAttachmentIds: [],
+    attachmentBusy: false,
     errors: {},
     conflict: false,
     saving: false,
@@ -2390,6 +3048,8 @@ function editorChanges(e: EditorState): Record<string, unknown> {
 
 function applySavedCardToEditor(e: EditorState, card: KanbanCard): void {
   const project = { ...card.project };
+  const savedAttachments = card.attachments ?? [];
+  const savedById = new Map(savedAttachments.map((attachment) => [attachment.id, attachment]));
   e.expectedRevision = card.revision;
   e.column = card.column;
   e.original = {
@@ -2400,7 +3060,29 @@ function applySavedCardToEditor(e: EditorState, card: KanbanCard): void {
     model: card.model ? { ...card.model } : null,
     variant: card.variant,
     agent: card.agent,
+    attachments: savedAttachments.map((attachment) => ({ ...attachment })),
   };
+
+  // Keep attachments that were added while this save was in flight, refresh
+  // saved metadata, and drop anything the server no longer has.
+  const merged: EditorAttachment[] = [];
+  const seen = new Set<string>();
+  for (const attachment of e.attachments) {
+    if (attachment.pending) {
+      merged.push(attachment);
+      continue;
+    }
+    const saved = savedById.get(attachment.id);
+    if (saved) {
+      merged.push({ ...saved, pending: false });
+      seen.add(saved.id);
+    }
+  }
+  for (const saved of savedAttachments) {
+    if (!seen.has(saved.id)) merged.push({ ...saved, pending: false });
+  }
+  e.attachments = merged;
+  e.removedAttachmentIds = e.removedAttachmentIds.filter((id) => savedById.has(id));
 }
 
 function scheduleEditorSave(delay: number): void {
@@ -2450,11 +3132,18 @@ async function performEditorSave(e: EditorState): Promise<boolean> {
     syncEditorDom();
     return false;
   }
+  const pendingUploads = (): EditorAttachment[] => e.attachments.filter((attachment) => attachment.pending && attachment.data);
   if (e.mode === 'create') {
-    if (!e.title.trim() && !e.prompt.trim()) return true;
+    if (!e.title.trim() && !e.prompt.trim() && e.attachments.length === 0) return true;
   } else {
     if (e.cardId === null || e.expectedRevision === null) return true;
-    if (Object.keys(editorChanges(e)).length === 0) return true;
+    if (
+      Object.keys(editorChanges(e)).length === 0
+      && pendingUploads().length === 0
+      && e.removedAttachmentIds.length === 0
+    ) {
+      return true;
+    }
   }
 
   e.saving = true;
@@ -2462,6 +3151,7 @@ async function performEditorSave(e: EditorState): Promise<boolean> {
   e.conflict = false;
   syncEditorDom();
   try {
+    let latestCard: KanbanCard | null = null;
     if (e.mode === 'create') {
       const res = await api<{ card: KanbanCard }>('POST', '/cards', {
         title: e.title,
@@ -2471,22 +3161,88 @@ async function performEditorSave(e: EditorState): Promise<boolean> {
         variant: normalizeVariant(e.variant),
         agent: normalizeAgent(e.agent),
       });
-      if (editor === e) {
-        e.mode = 'edit';
-        e.cardId = res.card.id;
-        applySavedCardToEditor(e, res.card);
-        syncEditorDom();
-      }
+      if (editor !== e) return true;
+      e.mode = 'edit';
+      e.cardId = res.card.id;
+      e.expectedRevision = res.card.revision;
+      e.column = res.card.column;
+      latestCard = res.card;
     } else {
       const changes = editorChanges(e);
-      const res = await api<{ card: KanbanCard }>('PATCH', `/cards/${encodeURIComponent(e.cardId!)}`, {
-        expectedRevision: e.expectedRevision,
-        ...changes,
-      });
-      if (editor === e) {
-        applySavedCardToEditor(e, res.card);
-        syncEditorDom();
+      if (Object.keys(changes).length > 0) {
+        const res = await api<{ card: KanbanCard }>('PATCH', `/cards/${encodeURIComponent(e.cardId!)}`, {
+          expectedRevision: e.expectedRevision,
+          ...changes,
+        });
+        if (editor !== e) return true;
+        latestCard = res.card;
+        e.expectedRevision = res.card.revision;
+        e.column = res.card.column;
+        // Keep pending attachments in the editor; only refresh saved fields for
+        // the next change comparison.
+        e.original = {
+          ...e.original,
+          title: res.card.title,
+          prompt: res.card.prompt,
+          projectId: res.card.project.id,
+          projectLabel: res.card.project.label,
+          model: res.card.model ? { ...res.card.model } : null,
+          variant: res.card.variant,
+          agent: res.card.agent,
+        };
       }
+    }
+
+    // Upload attachments added since the last save. Each upload is its own
+    // small revision bump so a failure leaves earlier uploads saved.
+    for (const pending of pendingUploads()) {
+      const uploaded = await uploadEditorAttachment(e, pending);
+      if (editor !== e) return true;
+      latestCard = uploaded.card;
+      e.expectedRevision = uploaded.card.revision;
+      e.column = uploaded.card.column;
+      const index = e.attachments.indexOf(pending);
+      if (index >= 0) {
+        const localPreview = pending.previewUrl;
+        if (localPreview) {
+          dropAttachmentPreview(uploaded.attachment.id);
+          attachmentPreviewCache.set(uploaded.attachment.id, localPreview);
+        }
+        e.attachments[index] = { ...uploaded.attachment, pending: false };
+      } else {
+        // Removed while the upload was in flight: delete the uploaded copy.
+        dropAttachmentPreview(uploaded.attachment.id);
+        if (pending.previewUrl) URL.revokeObjectURL(pending.previewUrl);
+        const removed = await api<{ card: KanbanCard }>(
+          'DELETE',
+          `/cards/${encodeURIComponent(e.cardId!)}/attachments/${encodeURIComponent(uploaded.attachment.id)}`,
+          { expectedRevision: e.expectedRevision },
+        );
+        if (editor !== e) return true;
+        latestCard = removed.card;
+        e.expectedRevision = removed.card.revision;
+        e.column = removed.card.column;
+      }
+    }
+
+    // Delete saved attachments the user removed.
+    while (e.removedAttachmentIds.length > 0) {
+      const attachmentId = e.removedAttachmentIds[0]!;
+      const removed = await api<{ card: KanbanCard }>(
+        'DELETE',
+        `/cards/${encodeURIComponent(e.cardId!)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { expectedRevision: e.expectedRevision },
+      );
+      if (editor !== e) return true;
+      e.removedAttachmentIds = e.removedAttachmentIds.filter((id) => id !== attachmentId);
+      latestCard = removed.card;
+      e.expectedRevision = removed.card.revision;
+      e.column = removed.card.column;
+    }
+
+    if (latestCard && editor === e) {
+      applySavedCardToEditor(e, latestCard);
+      syncEditorDom();
     }
   } catch (error) {
     const apiError = error instanceof ApiError ? error : null;

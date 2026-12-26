@@ -249,6 +249,13 @@ function createMockOpenChamberApi() {
     }>,
     dictationError: null as Record<string, unknown> | null,
     dictationText: 'Add a dictated sentence',
+    createdSessions: [] as Array<{ sessionId: string; body: any }>,
+    promptCalls: [] as Array<{ sessionId: string; directory: string | null; body: any }>,
+    sessionCounter: 0,
+    createError: null as string | null,
+    createStatus: 200,
+    promptError: null as string | null,
+    promptStatus: 200,
   };
   const upgradeSockets = new Set<Duplex>();
   const server = http.createServer((req, res) => {
@@ -266,6 +273,43 @@ function createMockOpenChamberApi() {
       }
       if (req.method === 'GET' && url.pathname === '/api/project') {
         reply(200, state.projects);
+        return;
+      }
+      if (req.method === 'POST' && url.pathname === '/api/openchamber/sessions') {
+        let body: any;
+        try {
+          body = JSON.parse(await readRequest(req));
+        } catch {
+          reply(400, { error: 'Bad JSON.' });
+          return;
+        }
+        if (state.createError) {
+          reply(state.createStatus, { error: state.createError });
+          return;
+        }
+        state.sessionCounter += 1;
+        const sessionId = `ses_attach_${state.sessionCounter}`;
+        const directory = `C:/mock/ses_attach_${state.sessionCounter}`;
+        state.createdSessions.push({ sessionId, body });
+        reply(200, { sessionId, directory, model: { providerID: 'p', modelID: 'm' } });
+        return;
+      }
+      const promptMatch = /^\/api\/session\/([^/]+)\/prompt$/.exec(url.pathname);
+      if (req.method === 'POST' && promptMatch) {
+        let body: any;
+        try {
+          body = JSON.parse(await readRequest(req));
+        } catch {
+          reply(400, { error: 'Bad JSON.' });
+          return;
+        }
+        const sessionId = decodeURIComponent(promptMatch[1] ?? '');
+        state.promptCalls.push({ sessionId, directory: url.searchParams.get('directory'), body });
+        if (state.promptError) {
+          reply(state.promptStatus, { error: state.promptError });
+          return;
+        }
+        reply(200, { data: { id: `msg_attach_${state.promptCalls.length}` } });
         return;
       }
       const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
@@ -1352,7 +1396,181 @@ async function main(): Promise<void> {
     assert.equal(openChamberApi.state.dictationStreams.length, streamsBeforeDisabled);
     await writeFile(settingsPath, originalSettings, 'utf8');
 
-    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, restart, and corruption guard is healthy.');
+    console.log('13. Prompt attachments: upload, preview, lock, start with files, failure, cleanup');
+    host.setStart(async (input) => {
+      throw hostError(`Unexpected host start for ${input.title}; attachment cards must use the local API.`);
+    });
+    reply = await create({ title: 'Attachment card', prompt: 'Check these', project: { id: 'path_demo', label: 'Demo' } });
+    assert.equal(reply.status, 201, reply.text);
+    const attachCard = reply.json.card;
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4, 5]);
+    const uploadRaw = (
+      cardId: string,
+      filename: string,
+      mimeType: string,
+      bytes: Uint8Array,
+      expectedRevision?: number,
+    ) => {
+      const query = new URLSearchParams({ filename, mimeType });
+      if (expectedRevision !== undefined) query.set('expectedRevision', String(expectedRevision));
+      return fetch(`${service!.base}/cards/${cardId}/attachments?${query.toString()}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': mimeType || 'application/octet-stream' },
+        body: new Uint8Array(bytes),
+      });
+    };
+    let attachmentResponse = await uploadRaw(attachCard.id, 'shot.png', 'image/png', pngBytes, attachCard.revision);
+    let attachmentReply: any = await attachmentResponse.json();
+    assert.equal(attachmentResponse.status, 201, JSON.stringify(attachmentReply));
+    const imageAttachment = attachmentReply.attachment;
+    assert.equal(imageAttachment.filename, 'shot.png');
+    assert.equal(imageAttachment.mimeType, 'image/png');
+    assert.equal(imageAttachment.size, pngBytes.byteLength);
+    assert.equal(attachmentReply.card.attachments.length, 1);
+    assert.equal(attachmentReply.card.revision, attachCard.revision + 1);
+    let attachRevision = attachmentReply.card.revision;
+
+    // Bytes stay in the attachments folder, not inside state.json.
+    const stateTextWithAttachment = await readFile(join(dataDir, 'state.json'), 'utf8');
+    assert.ok(stateTextWithAttachment.includes('"filename": "shot.png"'));
+    assert.equal(stateTextWithAttachment.includes(Buffer.from(pngBytes).toString('base64')), false);
+    assert.ok((await readdir(join(dataDir, 'attachments'))).includes(imageAttachment.id));
+
+    // Raw content route and JSON data URL preview route.
+    const contentResponse = await fetch(`${service.base}/attachments/${imageAttachment.id}/content`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(contentResponse.status, 200);
+    assert.equal(contentResponse.headers.get('content-type'), 'image/png');
+    assert.deepEqual(new Uint8Array(await contentResponse.arrayBuffer()), pngBytes);
+    reply = await request(service, token, 'GET', `/attachments/${imageAttachment.id}`);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.dataUrl, `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`);
+
+    // JSON base64 round-trip (hosts without service bytes, and direct API users).
+    reply = await request(service, token, 'POST', `/cards/${attachCard.id}/attachments`, {
+      filename: 'notes.txt',
+      mimeType: 'text/plain',
+      dataBase64: Buffer.from('hello attachments').toString('base64'),
+      expectedRevision: attachRevision,
+    });
+    assert.equal(reply.status, 201, reply.text);
+    const noteAttachment = reply.json.attachment;
+    assert.equal(reply.json.card.attachments.length, 2);
+    attachRevision = reply.json.card.revision;
+
+    // Validation and conflict guards must not leave orphan files behind.
+    attachmentResponse = await fetch(
+      `${service.base}/cards/${attachCard.id}/attachments?filename=empty.png&mimeType=image%2Fpng&expectedRevision=${attachRevision}`,
+      { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'image/png' }, body: new Uint8Array(0) },
+    );
+    assert.equal(attachmentResponse.status, 400);
+    reply = await request(service, token, 'POST', `/cards/${attachCard.id}/attachments`, {
+      filename: 'bad.bin',
+      mimeType: 'not a type',
+      dataBase64: Buffer.from('x').toString('base64'),
+      expectedRevision: attachRevision,
+    });
+    assert.equal(reply.status, 400);
+    assert.equal(reply.json.code, 'VALIDATION');
+    attachmentResponse = await uploadRaw(attachCard.id, 'stale.png', 'image/png', pngBytes, attachRevision - 1);
+    assert.equal(attachmentResponse.status, 409);
+    assert.equal((await attachmentResponse.json()).code, 'REVISION_CONFLICT');
+    assert.deepEqual((await readdir(join(dataDir, 'attachments'))).sort(), [imageAttachment.id, noteAttachment.id].sort());
+    assert.equal((await request(service, token, 'GET', '/attachments/att_missing/content')).status, 404);
+
+    // Remove the note while Draft: file disappears and the card revision bumps.
+    reply = await request(service, token, 'DELETE', `/cards/${attachCard.id}/attachments/${noteAttachment.id}`, {
+      expectedRevision: attachRevision,
+    });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.removedId, noteAttachment.id);
+    assert.equal(reply.json.card.attachments.length, 1);
+    attachRevision = reply.json.card.revision;
+    assert.equal((await request(service, token, 'GET', `/attachments/${noteAttachment.id}/content`)).status, 404);
+
+    // Ready locks attachments just like the prompt.
+    reply = await transition(attachCard.id, 'ready', attachRevision);
+    assert.equal(reply.status, 200, reply.text);
+    attachRevision = reply.json.card.revision;
+    attachmentResponse = await uploadRaw(attachCard.id, 'late.png', 'image/png', pngBytes, attachRevision);
+    assert.equal(attachmentResponse.status, 409);
+    assert.equal((await attachmentResponse.json()).code, 'CARD_LOCKED');
+    reply = await request(service, token, 'DELETE', `/cards/${attachCard.id}/attachments/${imageAttachment.id}`, {
+      expectedRevision: attachRevision,
+    });
+    assert.equal(reply.status, 409);
+    assert.equal(reply.json.code, 'CARD_LOCKED');
+
+    // Starting the card creates the session locally and sends the prompt with
+    // OpenCode file parts, without calling the text-only guest start.
+    const hostStartsBeforeAttachmentStart = host.state.starts.length;
+    const createdBeforeAttachmentStart = openChamberApi.state.createdSessions.length;
+    const promptsBeforeAttachmentStart = openChamberApi.state.promptCalls.length;
+    reply = await request(service, token, 'POST', `/cards/${attachCard.id}/start`, { expectedRevision: attachRevision });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('attachment card linked', async () => (await freshCard(attachCard.id))?.linkedSessionId === 'ses_attach_1');
+    assert.equal(host.state.starts.length, hostStartsBeforeAttachmentStart, 'Text-only host start must not be called');
+    assert.equal(openChamberApi.state.createdSessions.length, createdBeforeAttachmentStart + 1);
+    const createdAttachSession = openChamberApi.state.createdSessions[createdBeforeAttachmentStart]!;
+    assert.deepEqual(createdAttachSession.body, { projectId: 'path_demo', title: 'Attachment card' });
+    assert.equal(openChamberApi.state.promptCalls.length, promptsBeforeAttachmentStart + 1);
+    const attachPromptCall = openChamberApi.state.promptCalls[promptsBeforeAttachmentStart]!;
+    assert.equal(attachPromptCall.sessionId, createdAttachSession.sessionId);
+    assert.equal(attachPromptCall.directory, 'C:/mock/ses_attach_1');
+    assert.deepEqual(attachPromptCall.body, {
+      text: 'Check these',
+      files: [{ uri: `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`, name: 'shot.png' }],
+    });
+    const linkedAttachCard = await freshCard(attachCard.id);
+    assert.equal(linkedAttachCard.linkedDirectory, 'C:/mock/ses_attach_1');
+    assert.equal(linkedAttachCard.attachments.length, 1);
+
+    // A prompt failure after session creation leaves the card failed, naming the session.
+    reply = await create({ title: 'Broken attachment card', prompt: 'Still broken', project: { id: 'path_demo', label: 'Demo' } });
+    const brokenAttachCard = reply.json.card;
+    attachmentResponse = await uploadRaw(brokenAttachCard.id, 'broken.png', 'image/png', pngBytes, brokenAttachCard.revision);
+    attachmentReply = await attachmentResponse.json();
+    assert.equal(attachmentResponse.status, 201, JSON.stringify(attachmentReply));
+    reply = await transition(brokenAttachCard.id, 'ready', attachmentReply.card.revision);
+    assert.equal(reply.status, 200, reply.text);
+    openChamberApi.state.promptError = 'payload too large';
+    openChamberApi.state.promptStatus = 413;
+    reply = await request(service, token, 'POST', `/cards/${brokenAttachCard.id}/start`, {
+      expectedRevision: reply.json.card.revision,
+    });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('attachment prompt failure recorded', async () => {
+      const card = await freshCard(brokenAttachCard.id);
+      return card?.startAttempt?.state === 'failed';
+    });
+    let brokenAttachState = await freshCard(brokenAttachCard.id);
+    assert.equal(brokenAttachState.linkedSessionId, null);
+    assert.match(brokenAttachState.startAttempt.error, /ses_attach_2 was created/);
+    assert.match(brokenAttachState.startAttempt.error, /HTTP 413: payload too large/);
+    openChamberApi.state.promptError = null;
+
+    // Retry sends the attachment prompt again and links the new session.
+    reply = await request(service, token, 'POST', `/cards/${brokenAttachCard.id}/retry-start`, {
+      expectedRevision: brokenAttachState.revision,
+    });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('retried attachment card linked', async () => (await freshCard(brokenAttachCard.id))?.linkedSessionId === 'ses_attach_3');
+    assert.equal(openChamberApi.state.createdSessions.length, createdBeforeAttachmentStart + 3);
+
+    // Deleting cards removes their attachment files and never deletes sessions.
+    const attachmentIds = [
+      linkedAttachCard.attachments[0].id,
+      (await freshCard(brokenAttachCard.id)).attachments[0].id,
+    ];
+    assert.equal((await request(service, token, 'DELETE', `/cards/${attachCard.id}`)).status, 200);
+    assert.equal((await request(service, token, 'DELETE', `/cards/${brokenAttachCard.id}`)).status, 200);
+    for (const id of attachmentIds) {
+      assert.equal((await request(service, token, 'GET', `/attachments/${id}/content`)).status, 404);
+    }
+    assert.deepEqual(await readdir(join(dataDir, 'attachments')), []);
+
+    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, attachments, restart, and corruption guard is healthy.');
   } catch (error) {
     for (const proc of opened) {
       try {

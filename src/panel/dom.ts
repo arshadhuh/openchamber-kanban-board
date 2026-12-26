@@ -13,10 +13,12 @@ type Props = {
   type?: string;
   value?: string;
   placeholder?: string;
+  alt?: string;
   disabled?: boolean;
   hidden?: boolean;
   readOnly?: boolean;
   draggable?: boolean;
+  multiple?: boolean;
   maxLength?: number;
   rows?: number;
   spellcheck?: boolean;
@@ -40,6 +42,7 @@ type Props = {
   onInput?: (event: Event) => void;
   onChange?: (event: Event) => void;
   onKeyDown?: (event: KeyboardEvent) => void;
+  onPaste?: (event: ClipboardEvent) => void;
   onSubmit?: (event: SubmitEvent) => void;
   onBlur?: (event: FocusEvent) => void;
   onFocus?: (event: FocusEvent) => void;
@@ -68,6 +71,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       else if (key === 'onInput') node.addEventListener('input', value as EventListener);
       else if (key === 'onChange') node.addEventListener('change', value as EventListener);
       else if (key === 'onKeyDown') node.addEventListener('keydown', value as EventListener);
+      else if (key === 'onPaste') node.addEventListener('paste', value as EventListener);
       else if (key === 'onSubmit') node.addEventListener('submit', value as EventListener);
       else if (key === 'onBlur') node.addEventListener('blur', value as EventListener);
       else if (key === 'onFocus') node.addEventListener('focus', value as EventListener);
@@ -77,7 +81,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       else if (key === 'onDragOver') node.addEventListener('dragover', value as EventListener);
       else if (key === 'onDragLeave') node.addEventListener('dragleave', value as EventListener);
       else if (key === 'onDrop') node.addEventListener('drop', value as EventListener);
-      else if (key === 'disabled' || key === 'hidden' || key === 'readOnly' || key === 'spellcheck' || key === 'draggable') {
+      else if (key === 'disabled' || key === 'hidden' || key === 'readOnly' || key === 'spellcheck' || key === 'draggable' || key === 'multiple') {
         (node as unknown as Record<string, unknown>)[key] = Boolean(value);
       } else if (key === 'value') (node as HTMLInputElement).value = String(value);
       else if (key === 'maxLength' || key === 'rows' || key === 'tabIndex') {
@@ -119,6 +123,8 @@ export const ICONS = {
   question: '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.2.9-1.2 1.7v.4m0 2.6v.2"/>',
   mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3M8.5 20.5h7"/>',
   stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
+  attachment: '<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+  file: '<path d="M14 3.5H7A1.5 1.5 0 0 0 5.5 5v14A1.5 1.5 0 0 0 7 20.5h10a1.5 1.5 0 0 0 1.5-1.5V8L14 3.5Z"/><path d="M14 3.5V8h4.5"/>',
 } as const;
 
 export type IconName = keyof typeof ICONS;

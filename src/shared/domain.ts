@@ -40,6 +40,11 @@ export const CHATS_SCOPE: ProjectScope = { id: CHATS_SCOPE_ID, label: CHATS_SCOP
 
 export const TITLE_MAX = 200;
 export const PROMPT_MAX = 64_000;
+export const ATTACHMENTS_MAX = 8;
+export const ATTACHMENT_FILENAME_MAX = 200;
+export const ATTACHMENT_MIME_MAX = 100;
+export const ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+export const ATTACHMENTS_TOTAL_MAX_BYTES = 25 * 1024 * 1024;
 export const AGENT_MAX = 80;
 export const VARIANT_MAX = 64;
 export const PROJECT_ID_MAX = 256;
@@ -70,6 +75,14 @@ export type StartAttempt = {
   error?: string;
 };
 
+/** Metadata for a prompt attachment. The bytes live beside state.json in the service data folder. */
+export type CardAttachment = {
+  id: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+};
+
 export type Card = {
   id: string;
   title: string;
@@ -91,6 +104,8 @@ export type Card = {
   revision: number;
   /** True for cards mirrored in from OpenChamber's In work / Done session state. */
   imported?: boolean;
+  /** Prompt attachments, available while the prompt is editable and sent with the first prompt. */
+  attachments?: CardAttachment[];
 };
 
 export type SyncedSessionWorkState = 'open' | 'done';
@@ -131,6 +146,7 @@ export type StartPayload = {
   model: ModelRef | null;
   variant: string | null;
   agent: string | null;
+  attachments: CardAttachment[];
 };
 
 export type HostStartInput = {
@@ -210,6 +226,40 @@ export function cleanPrompt(value: unknown): string {
     throw new KanbanError('VALIDATION', `Prompt must be at most ${PROMPT_MAX.toLocaleString('en-US')} characters.`, 400);
   }
   return value;
+}
+
+export function cleanAttachmentFilename(value: unknown, fallback = ''): string {
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Attachment filename must be text.', 400);
+  let name = value
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .pop()
+    ?.trim() ?? '';
+  if (!name || name === '.' || name === '..') {
+    name = fallback.trim();
+    if (!name) throw new KanbanError('VALIDATION', 'Attachment filename is required.', 400);
+  }
+  if (name.length > ATTACHMENT_FILENAME_MAX) {
+    const dot = name.lastIndexOf('.');
+    const extension = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : '';
+    name = `${name.slice(0, ATTACHMENT_FILENAME_MAX - extension.length).trimEnd()}${extension}`;
+  }
+  return name;
+}
+
+export function cleanAttachmentMimeType(value: unknown): string {
+  if (value === null || value === undefined) return 'application/octet-stream';
+  if (typeof value !== 'string') throw new KanbanError('VALIDATION', 'Attachment type must be text.', 400);
+  const mimeType = value.trim().toLowerCase();
+  if (!mimeType) return 'application/octet-stream';
+  if (
+    mimeType.length > ATTACHMENT_MIME_MAX
+    || !/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(mimeType)
+  ) {
+    throw new KanbanError('VALIDATION', 'Attachment type is invalid.', 400);
+  }
+  return mimeType;
 }
 
 export function cleanAgent(value: unknown): string | null {
@@ -456,6 +506,87 @@ export function applyCardPatch(
   return { card, changed };
 }
 
+export type AddAttachmentInput = {
+  id: unknown;
+  filename: unknown;
+  mimeType: unknown;
+  size: unknown;
+};
+
+export function addCardAttachment(
+  state: KanbanState,
+  cardId: string,
+  input: AddAttachmentInput,
+  expectedRevision: number | undefined,
+  now: number,
+): { card: Card; attachment: CardAttachment; changed: boolean } {
+  const card = requireCard(state, cardId);
+  if (card.column !== 'draft') {
+    throw new KanbanError('CARD_LOCKED', 'Attachments are locked. Move the card back to Draft to edit them.', 409);
+  }
+  if (expectedRevision !== undefined) assertRevision(card, expectedRevision);
+
+  const id = typeof input.id === 'string' ? input.id.trim() : '';
+  if (!id || id.length > 256 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new KanbanError('VALIDATION', 'Attachment ID is invalid.', 400);
+  }
+  const filename = cleanAttachmentFilename(input.filename);
+  const mimeType = cleanAttachmentMimeType(input.mimeType);
+  if (typeof input.size !== 'number' || !Number.isInteger(input.size) || input.size <= 0) {
+    throw new KanbanError('VALIDATION', 'Attachment is empty.', 400);
+  }
+  if (input.size > ATTACHMENT_MAX_BYTES) {
+    throw new KanbanError(
+      'ATTACHMENT_TOO_LARGE',
+      `Attachments can be at most ${ATTACHMENT_MAX_BYTES / (1024 * 1024)} MB each.`,
+      413,
+    );
+  }
+
+  const existing = card.attachments ?? [];
+  if (existing.some((attachment) => attachment.id === id)) {
+    throw new KanbanError('VALIDATION', 'That attachment is already on this card.', 400);
+  }
+  if (existing.length >= ATTACHMENTS_MAX) {
+    throw new KanbanError('TOO_MANY_ATTACHMENTS', `A card can have at most ${ATTACHMENTS_MAX} attachments.`, 400);
+  }
+  const totalSize = existing.reduce((sum, attachment) => sum + attachment.size, 0) + input.size;
+  if (totalSize > ATTACHMENTS_TOTAL_MAX_BYTES) {
+    throw new KanbanError(
+      'ATTACHMENTS_TOO_LARGE',
+      `Attachments can total at most ${ATTACHMENTS_TOTAL_MAX_BYTES / (1024 * 1024)} MB per card.`,
+      413,
+    );
+  }
+
+  const attachment: CardAttachment = { id, filename, mimeType, size: input.size };
+  card.attachments = [...existing, attachment];
+  touch(card, now);
+  return { card, attachment: { ...attachment }, changed: true };
+}
+
+export function removeCardAttachment(
+  state: KanbanState,
+  cardId: string,
+  attachmentId: string,
+  expectedRevision: number | undefined,
+  now: number,
+): { card: Card; removed: CardAttachment; changed: boolean } {
+  const card = requireCard(state, cardId);
+  if (card.column !== 'draft') {
+    throw new KanbanError('CARD_LOCKED', 'Attachments are locked. Move the card back to Draft to edit them.', 409);
+  }
+  if (expectedRevision !== undefined) assertRevision(card, expectedRevision);
+  const existing = card.attachments ?? [];
+  const removed = existing.find((attachment) => attachment.id === attachmentId);
+  if (!removed) throw new KanbanError('NOT_FOUND', 'That attachment no longer exists.', 404);
+  const next = existing.filter((attachment) => attachment.id !== attachmentId);
+  if (next.length > 0) card.attachments = next;
+  else delete card.attachments;
+  touch(card, now);
+  return { card, removed: { ...removed }, changed: true };
+}
+
 export function patchFromBody(input: Dict): { patch: CardPatch; expectedRevision: number } {
   assertAllowedKeys(input, ['expectedRevision', 'title', 'prompt', 'project', 'model', 'variant', 'agent'], 'card update');
   const expectedRevision = readExpectedRevision(input);
@@ -520,6 +651,10 @@ export function applyTransition(
   return { card, changed: true };
 }
 
+function snapshotAttachments(attachments: readonly CardAttachment[] | undefined): CardAttachment[] {
+  return (attachments ?? []).map((attachment) => ({ ...attachment }));
+}
+
 function snapshotStartPayload(card: Card, attemptId: string): StartPayload {
   return {
     cardId: card.id,
@@ -530,6 +665,7 @@ function snapshotStartPayload(card: Card, attemptId: string): StartPayload {
     model: card.model ? { ...card.model } : null,
     variant: card.variant,
     agent: card.agent,
+    attachments: snapshotAttachments(card.attachments),
   };
 }
 
@@ -1067,6 +1203,42 @@ function storedStartAttempt(value: unknown, name: string): StartAttempt | null {
   return { id, state, startedAt, endedAt, error };
 }
 
+function storedAttachments(value: unknown, name: string): CardAttachment[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) fail(`${name} must be an array.`);
+  if (value.length > ATTACHMENTS_MAX) fail(`${name} has too many attachments.`);
+  const ids = new Set<string>();
+  const attachments: CardAttachment[] = [];
+  let totalSize = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const raw = value[index];
+    const where = `${name}[${index}]`;
+    if (!isRecord(raw)) fail(`${where} must be an object.`);
+    const id = raw.id;
+    if (typeof id !== 'string' || !id.trim() || id.length > 256 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+      fail(`${where}.id is invalid.`);
+    }
+    if (ids.has(id)) fail(`${name} has a duplicate attachment id: ${id}.`);
+    ids.add(id);
+    let filename: string;
+    let mimeType: string;
+    try {
+      filename = cleanAttachmentFilename(raw.filename);
+      mimeType = cleanAttachmentMimeType(raw.mimeType);
+    } catch (error) {
+      fail(`${where}: ${error instanceof Error ? error.message : 'invalid attachment.'}`);
+    }
+    const size = raw.size;
+    if (typeof size !== 'number' || !Number.isInteger(size) || size <= 0 || size > ATTACHMENT_MAX_BYTES) {
+      fail(`${where}.size is invalid.`);
+    }
+    totalSize += size;
+    if (totalSize > ATTACHMENTS_TOTAL_MAX_BYTES) fail(`${name} is too large.`);
+    attachments.push({ id, filename, mimeType, size });
+  }
+  return attachments;
+}
+
 function storedCard(value: unknown, index: number): Card {
   const where = `cards[${index}]`;
   if (!isRecord(value)) fail(`${where} must be an object.`);
@@ -1093,6 +1265,8 @@ function storedCard(value: unknown, index: number): Card {
   if (typeof rawPrompt !== 'string') fail(`${where}.prompt must be text.`);
   if (rawPrompt.length > PROMPT_MAX) fail(`${where}.prompt is too long.`);
   if (cardColumn !== 'draft' && !imported && !rawPrompt.trim()) fail(`${where}.prompt cannot be empty outside Draft.`);
+
+  const attachments = storedAttachments(value.attachments, `${where}.attachments`);
 
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
@@ -1183,6 +1357,7 @@ function storedCard(value: unknown, index: number): Card {
     doneAt,
     revision,
     ...(imported ? { imported: true } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
   };
 }
 

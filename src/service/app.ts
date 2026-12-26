@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import type { GuestTone, ServiceHost, ServiceMark } from '@openchamber/sdk';
 
 import {
+  ATTACHMENT_MAX_BYTES,
   KanbanError,
+  addCardAttachment,
   applyCardPatch,
   applyReconcileResults,
   applySessionEvent,
@@ -11,6 +13,8 @@ import {
   applyTransition,
   beginRetryStart,
   beginStart,
+  cleanAttachmentFilename,
+  cleanAttachmentMimeType,
   computeDesiredMarkSessions,
   createCard,
   deleteCard,
@@ -20,14 +24,22 @@ import {
   isRecord,
   patchFromBody,
   readExpectedRevision,
+  removeCardAttachment,
   returnToReady,
   type Card,
+  type CardAttachment,
   type KanbanState,
   type SessionStatus,
   type StartPayload,
   type SyncedSession,
 } from '../shared/domain.ts';
 import { readOpenChamberAgents } from './agents.ts';
+import {
+  AttachmentStore,
+  createOpenChamberAttachmentSessionStarter,
+  type AttachmentSessionStarter,
+  type AttachmentStartFile,
+} from './attachments.ts';
 import { readOpenChamberDefaults, type OpenChamberDefaults } from './defaults.ts';
 import { readOpenChamberSyncedSessions } from './sessions.ts';
 import { StateStore, type Mutation } from './store.ts';
@@ -123,6 +135,8 @@ export type KanbanServiceOptions = {
   readAgents?: () => Promise<string[]>;
   markSessionWorkDone?: SessionWorkMarker;
   readSessions?: () => Promise<SyncedSession[]>;
+  attachmentStore?: AttachmentStore;
+  startAttachments?: AttachmentSessionStarter;
 };
 
 export class KanbanService {
@@ -135,6 +149,8 @@ export class KanbanService {
   private readonly readAgents: () => Promise<string[]>;
   private readonly markSessionWorkDone: SessionWorkMarker;
   private readonly readSessions: () => Promise<SyncedSession[]>;
+  private readonly attachmentStore: AttachmentStore;
+  private readonly startAttachments: AttachmentSessionStarter;
 
   private readonly markedSessions = new Set<string>();
   private readonly workMarkedSessions = new Set<string>();
@@ -154,6 +170,8 @@ export class KanbanService {
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
     this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
+    this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
+    this.startAttachments = options.startAttachments ?? createOpenChamberAttachmentSessionStarter();
   }
 
   async init(): Promise<{ interruptedIds: string[] }> {
@@ -213,6 +231,109 @@ export class KanbanService {
       return { changed: result.changed, value: structuredClone(result.card) };
     });
     return { card };
+  }
+
+  async addAttachment(
+    cardId: string,
+    input: { filename?: unknown; mimeType?: unknown; bytes: Uint8Array; expectedRevision?: unknown },
+  ): Promise<{ card: Card; attachment: CardAttachment }> {
+    const filename = cleanAttachmentFilename(input.filename);
+    const mimeType = cleanAttachmentMimeType(input.mimeType);
+    const bytes = input.bytes;
+    if (bytes.byteLength === 0) {
+      throw new KanbanError('VALIDATION', 'Attachment is empty.', 400);
+    }
+    if (bytes.byteLength > ATTACHMENT_MAX_BYTES) {
+      throw new KanbanError(
+        'ATTACHMENT_TOO_LARGE',
+        `Attachments can be at most ${ATTACHMENT_MAX_BYTES / (1024 * 1024)} MB each.`,
+        413,
+      );
+    }
+    const expectedRevision = input.expectedRevision === undefined
+      ? undefined
+      : readExpectedRevision({ expectedRevision: input.expectedRevision });
+
+    // Refuse obviously locked/missing cards before writing a file that would
+    // immediately be removed again.
+    const existingCard = this.store.getState().cards.find((card) => card.id === cardId);
+    if (!existingCard) throw new KanbanError('NOT_FOUND', 'That card no longer exists.', 404);
+    if (existingCard.column !== 'draft') {
+      throw new KanbanError('CARD_LOCKED', 'Attachments are locked. Move the card back to Draft to edit them.', 409);
+    }
+
+    const id = `att_${randomUUID()}`;
+    await this.attachmentStore.write(id, bytes);
+    try {
+      const outcome = await this.mutate((draft) => {
+        const result = addCardAttachment(
+          draft,
+          cardId,
+          { id, filename, mimeType, size: bytes.byteLength },
+          expectedRevision,
+          this.now(),
+        );
+        return {
+          changed: result.changed,
+          value: { card: structuredClone(result.card), attachment: result.attachment },
+        };
+      });
+      return outcome;
+    } catch (error) {
+      await this.attachmentStore.remove(id).catch((removeError) => {
+        this.log(`Could not remove unused attachment ${id}: ${logError(removeError)}`);
+      });
+      throw error;
+    }
+  }
+
+  async removeAttachment(
+    cardId: string,
+    attachmentId: string,
+    input: unknown,
+  ): Promise<{ card: Card; removedId: string }> {
+    const body = input === undefined || input === null ? {} : requireRecord(input, 'attachment delete request');
+    assertKeys(body, ['expectedRevision'], 'attachment delete request');
+    const expectedRevision = Object.prototype.hasOwnProperty.call(body, 'expectedRevision')
+      ? readExpectedRevision(body)
+      : undefined;
+    const outcome = await this.mutate((draft) => {
+      const result = removeCardAttachment(draft, cardId, attachmentId, expectedRevision, this.now());
+      return {
+        changed: result.changed,
+        value: { card: structuredClone(result.card), removed: result.removed },
+      };
+    });
+    try {
+      await this.attachmentStore.remove(outcome.removed.id);
+    } catch (error) {
+      this.log(`Could not remove attachment file ${outcome.removed.id}: ${logError(error)}`);
+    }
+    return { card: outcome.card, removedId: outcome.removed.id };
+  }
+
+  findAttachment(attachmentId: string): CardAttachment | null {
+    for (const card of this.store.getState().cards) {
+      const attachment = card.attachments?.find((entry) => entry.id === attachmentId);
+      if (attachment) return { ...attachment };
+    }
+    return null;
+  }
+
+  async readAttachmentContent(attachmentId: string): Promise<{ attachment: CardAttachment; bytes: Buffer }> {
+    const attachment = this.findAttachment(attachmentId);
+    if (!attachment) throw new KanbanError('NOT_FOUND', 'That attachment no longer exists.', 404);
+    try {
+      const bytes = await this.attachmentStore.read(attachmentId);
+      return { attachment, bytes };
+    } catch (error) {
+      this.log(`Could not read attachment file ${attachmentId}: ${logError(error)}`);
+      throw new KanbanError(
+        'ATTACHMENT_MISSING',
+        `Attachment "${attachment.filename}" could not be read from the Kanban data folder.`,
+        404,
+      );
+    }
   }
 
   async transition(cardId: string, input: unknown): Promise<{ card: Card }> {
@@ -283,10 +404,19 @@ export class KanbanService {
     if (Object.prototype.hasOwnProperty.call(body, 'expectedRevision')) {
       expectedRevision = readExpectedRevision(body);
     }
-    await this.mutate((draft) => {
+    const removed = await this.mutate((draft) => {
       const result = deleteCard(draft, cardId, expectedRevision);
-      return { changed: result.changed, value: result.card.id };
+      return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (removed.attachments && removed.attachments.length > 0) {
+      await mapWithConcurrency(removed.attachments, 4, async (attachment) => {
+        try {
+          await this.attachmentStore.remove(attachment.id);
+        } catch (error) {
+          this.log(`Could not remove attachment file ${attachment.id} for deleted card ${cardId}: ${logError(error)}`);
+        }
+      });
+    }
     return { deletedId: cardId };
   }
 
@@ -305,7 +435,22 @@ export class KanbanService {
   private async runStart(start: StartPayload): Promise<void> {
     let started: { sessionId: string; directory: string | null };
     try {
-      const result = await this.host.sessions.start(hostStartInput(start));
+      let result: { sessionId?: unknown; directory?: unknown } | null | undefined;
+      if (start.attachments.length > 0) {
+        const files: AttachmentStartFile[] = [];
+        for (const attachment of start.attachments) {
+          let data: Buffer;
+          try {
+            data = await this.attachmentStore.read(attachment.id);
+          } catch {
+            throw new Error(`Attachment "${attachment.filename}" could not be read from the Kanban data folder.`);
+          }
+          files.push({ filename: attachment.filename, mimeType: attachment.mimeType, data });
+        }
+        result = await this.startAttachments(start, files);
+      } else {
+        result = await this.host.sessions.start(hostStartInput(start));
+      }
       const sessionId = typeof result?.sessionId === 'string' ? result.sessionId.trim() : '';
       if (!sessionId) throw new Error('OpenChamber returned no session ID.');
       const directory = typeof result.directory === 'string' && result.directory.length > 0 ? result.directory : null;

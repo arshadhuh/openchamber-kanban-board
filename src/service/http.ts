@@ -3,7 +3,7 @@ import http from 'node:http';
 
 import { SESSION_EVENTS_PATH, readSessionEventRequest, type GuestSessionEventResult } from '@openchamber/sdk';
 
-import { KanbanError } from '../shared/domain.ts';
+import { ATTACHMENT_MAX_BYTES, KanbanError, isRecord } from '../shared/domain.ts';
 import { KanbanService } from './app.ts';
 import { createOpenChamberDictationTranscriber } from './dictation.ts';
 import { StateWriteError } from './store.ts';
@@ -11,6 +11,8 @@ import { StateWriteError } from './store.ts';
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_DICTATION_BYTES = 8 * 1024 * 1024;
 const MAX_DICTATION_JSON_BYTES = 12 * 1024 * 1024;
+const MAX_ATTACHMENT_JSON_BYTES = Math.ceil((ATTACHMENT_MAX_BYTES * 4) / 3) + 4096;
+const MAX_ATTACHMENT_PREVIEW_JSON_BYTES = 5 * 1024 * 1024;
 
 const transcribeDictationAudio = createOpenChamberDictationTranscriber();
 
@@ -37,6 +39,22 @@ function sendJson(
     ...extraHeaders,
   });
   res.end(text);
+}
+
+function sendBytes(
+  res: http.ServerResponse,
+  status: number,
+  bytes: Uint8Array,
+  contentType: string,
+): void {
+  const body = Buffer.from(bytes);
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Content-Length': body.byteLength,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+  });
+  res.end(body);
 }
 
 function isAuthorized(req: http.IncomingMessage, token: string): boolean {
@@ -180,6 +198,113 @@ async function handleRequest(
     }
     const result = await transcribeDictationAudio(audio);
     sendJson(res, 200, { ok: true, text: result.text });
+    return;
+  }
+
+  const cardAttachmentMatch = /^\/cards\/([^/]+)\/attachments(?:\/([^/]+))?$/.exec(path);
+  if (cardAttachmentMatch) {
+    let cardId: string;
+    let attachmentId: string | undefined;
+    try {
+      cardId = decodeURIComponent(cardAttachmentMatch[1] ?? '');
+      attachmentId = cardAttachmentMatch[2] === undefined ? undefined : decodeURIComponent(cardAttachmentMatch[2]);
+    } catch {
+      throw new KanbanError('VALIDATION', 'Card or attachment ID is not valid URL encoding.', 400);
+    }
+    if (!cardId || cardId.length > 256) throw new KanbanError('VALIDATION', 'Card ID is invalid.', 400);
+    if (attachmentId !== undefined && (!attachmentId || attachmentId.length > 256)) {
+      throw new KanbanError('VALIDATION', 'Attachment ID is invalid.', 400);
+    }
+
+    if (attachmentId === undefined) {
+      if (method !== 'POST') {
+        methodNotAllowed(res, ['POST']);
+        return;
+      }
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+      let filename: unknown = url.searchParams.get('filename') ?? undefined;
+      let mimeType: unknown = url.searchParams.get('mimeType') ?? undefined;
+      const revisionParam = url.searchParams.get('expectedRevision');
+      let expectedRevision: unknown = revisionParam === null || revisionParam === '' ? undefined : Number(revisionParam);
+      let bytes: Uint8Array;
+
+      if (contentType.startsWith('application/json')) {
+        const text = await readBody(req, MAX_ATTACHMENT_JSON_BYTES);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(text || 'null');
+        } catch {
+          throw new KanbanError('VALIDATION', 'Request body must be valid JSON.', 400);
+        }
+        if (!isRecord(parsed)) throw new KanbanError('VALIDATION', 'Attachment upload must be a JSON object.', 400);
+        for (const key of Object.keys(parsed)) {
+          if (!['filename', 'mimeType', 'dataBase64', 'expectedRevision'].includes(key)) {
+            throw new KanbanError('VALIDATION', `Unknown field "${key}" on attachment upload.`, 400);
+          }
+        }
+        if (parsed.filename !== undefined) filename = parsed.filename;
+        if (parsed.mimeType !== undefined) mimeType = parsed.mimeType;
+        if (parsed.expectedRevision !== undefined) expectedRevision = parsed.expectedRevision;
+        const encoded = typeof parsed.dataBase64 === 'string' ? parsed.dataBase64.trim() : '';
+        if (!encoded) throw new KanbanError('VALIDATION', 'dataBase64 is required.', 400);
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+          throw new KanbanError('VALIDATION', 'dataBase64 is not valid base64.', 400);
+        }
+        bytes = Buffer.from(encoded, 'base64');
+      } else {
+        bytes = await readRawBody(req, ATTACHMENT_MAX_BYTES);
+        if (mimeType === undefined || mimeType === '') {
+          const headerType = String(req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+          if (headerType && headerType !== 'application/octet-stream') mimeType = headerType;
+        }
+      }
+
+      const result = await service.addAttachment(cardId, {
+        filename,
+        mimeType,
+        bytes,
+        expectedRevision,
+      });
+      sendJson(res, 201, { ok: true, ...result });
+      return;
+    }
+
+    if (method !== 'DELETE') {
+      methodNotAllowed(res, ['DELETE']);
+      return;
+    }
+    const body = await readJson(req);
+    const result = await service.removeAttachment(cardId, attachmentId, body);
+    sendJson(res, 200, { ok: true, ...result });
+    return;
+  }
+
+  const attachmentDataMatch = /^\/attachments\/([^/]+)(\/content)?$/.exec(path);
+  if (attachmentDataMatch) {
+    if (method !== 'GET') {
+      methodNotAllowed(res, ['GET']);
+      return;
+    }
+    let attachmentId: string;
+    try {
+      attachmentId = decodeURIComponent(attachmentDataMatch[1] ?? '');
+    } catch {
+      throw new KanbanError('VALIDATION', 'Attachment ID is not valid URL encoding.', 400);
+    }
+    if (!attachmentId || attachmentId.length > 256) throw new KanbanError('VALIDATION', 'Attachment ID is invalid.', 400);
+    const { attachment, bytes } = await service.readAttachmentContent(attachmentId);
+    if (attachmentDataMatch[2]) {
+      sendBytes(res, 200, bytes, attachment.mimeType);
+      return;
+    }
+    if (bytes.byteLength > MAX_ATTACHMENT_PREVIEW_JSON_BYTES) {
+      throw new KanbanError('PAYLOAD_TOO_LARGE', 'Attachment is too large for inline preview.', 413);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      attachment,
+      dataUrl: `data:${attachment.mimeType};base64,${bytes.toString('base64')}`,
+    });
     return;
   }
 

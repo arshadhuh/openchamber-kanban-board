@@ -3,16 +3,22 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import {
+  ATTACHMENTS_MAX,
+  ATTACHMENT_FILENAME_MAX,
+  ATTACHMENT_MAX_BYTES,
   CHATS_SCOPE,
   CHATS_SCOPE_ID,
   INTERRUPTED_START_MESSAGE,
   KanbanError,
+  addCardAttachment,
   applyCardPatch,
   applyReconcileResults,
   applySessionEvent,
   applyTransition,
   beginRetryStart,
   beginStart,
+  cleanAttachmentFilename,
+  cleanAttachmentMimeType,
   computeDesiredMarkSessions,
   createCard,
   deleteCard,
@@ -26,6 +32,7 @@ import {
   readyProblems,
   reconcileTarget,
   recoverInterruptedStarts,
+  removeCardAttachment,
   returnToReady,
   type Card,
   type KanbanState,
@@ -503,6 +510,139 @@ describe('Start attempts, failures, and return to Ready', () => {
     finishStartSuccess(state, 'card_1', 'att_1', { sessionId: 'ses_1', directory: '/d' }, NOW + 4);
     expect(state.cards[0]!.title).toBe('Renamed while starting');
     expect(state.cards[0]!.linkedSessionId).toBe('ses_1');
+  });
+});
+
+describe('Prompt attachments', () => {
+  test('cleans filenames and MIME types for storage', () => {
+    expect(cleanAttachmentFilename('  C:\\Users\\me\\shot.png  ')).toBe('shot.png');
+    expect(cleanAttachmentFilename('folder/photo.jpg')).toBe('photo.jpg');
+    expect(cleanAttachmentFilename('bad\u0000name\u001f.txt')).toBe('badname.txt');
+    expect(cleanAttachmentFilename('', 'image.png')).toBe('image.png');
+    expect(() => cleanAttachmentFilename('..')).toThrow(/required/i);
+    const longName = cleanAttachmentFilename(`${'a'.repeat(400)}.png`);
+    expect(longName.length).toBe(ATTACHMENT_FILENAME_MAX);
+    expect(longName.endsWith('.png')).toBe(true);
+    expect(cleanAttachmentMimeType(' Image/PNG ')).toBe('image/png');
+    expect(cleanAttachmentMimeType('')).toBe('application/octet-stream');
+    expect(() => cleanAttachmentMimeType('not a mime')).toThrow(/invalid/i);
+  });
+
+  test('adds and removes attachments only while Draft, with revision and size guards', () => {
+    const { state, card } = makeDraft();
+    const revisionBefore = card.revision;
+    const added = addCardAttachment(
+      state,
+      'card_1',
+      { id: 'att_1', filename: 'shot.png', mimeType: 'image/png', size: 1234 },
+      revisionBefore,
+      NOW + 5,
+    );
+    expect(added.card.attachments).toEqual([{ id: 'att_1', filename: 'shot.png', mimeType: 'image/png', size: 1234 }]);
+    expect(added.card.revision).toBe(revisionBefore + 1);
+    expectCode(
+      () => addCardAttachment(state, 'card_1', { id: 'att_2', filename: 'b.png', mimeType: 'image/png', size: 1 }, revisionBefore, NOW + 6),
+      'REVISION_CONFLICT',
+    );
+    expectCode(
+      () => addCardAttachment(state, 'card_1', { id: 'att_2', filename: 'b.png', mimeType: 'image/png', size: 0 }, added.card.revision, NOW + 6),
+      'VALIDATION',
+    );
+    expectCode(
+      () => addCardAttachment(
+        state,
+        'card_1',
+        { id: 'att_3', filename: 'huge.bin', mimeType: 'application/octet-stream', size: ATTACHMENT_MAX_BYTES + 1 },
+        added.card.revision,
+        NOW + 6,
+      ),
+      'ATTACHMENT_TOO_LARGE',
+    );
+
+    // Fill the remaining attachment slots; the next one is refused.
+    let revision = added.card.revision;
+    for (let index = 2; index <= ATTACHMENTS_MAX; index += 1) {
+      const result = addCardAttachment(
+        state,
+        'card_1',
+        { id: `att_${index}`, filename: `f${index}.txt`, mimeType: 'text/plain', size: 10 },
+        revision,
+        NOW + 10 + index,
+      );
+      revision = result.card.revision;
+    }
+    expectCode(
+      () => addCardAttachment(
+        state,
+        'card_1',
+        { id: 'att_extra', filename: 'extra.txt', mimeType: 'text/plain', size: 10 },
+        revision,
+        NOW + 30,
+      ),
+      'TOO_MANY_ATTACHMENTS',
+    );
+
+    const removed = removeCardAttachment(state, 'card_1', 'att_1', revision, NOW + 31);
+    expect(removed.removed.id).toBe('att_1');
+    expect(removed.card.attachments?.some((attachment) => attachment.id === 'att_1')).toBe(false);
+    expectCode(() => removeCardAttachment(state, 'card_1', 'att_missing', removed.card.revision, NOW + 32), 'NOT_FOUND');
+
+    // Removing the last attachment removes the optional field.
+    let current = removed.card.revision;
+    for (const attachment of [...(removed.card.attachments ?? [])]) {
+      current = removeCardAttachment(state, 'card_1', attachment.id, current, NOW + 33).card.revision;
+    }
+    expect('attachments' in state.cards[0]!).toBe(false);
+
+    // Attachments lock as soon as the card leaves Draft.
+    addCardAttachment(state, 'card_1', { id: 'att_ready', filename: 'a.png', mimeType: 'image/png', size: 5 }, current, NOW + 34);
+    const draftCard = state.cards[0]!;
+    applyTransition(state, 'card_1', 'ready', draftCard.revision, NOW + 35);
+    const readyCard = state.cards[0]!;
+    expectCode(
+      () => addCardAttachment(state, 'card_1', { id: 'att_x', filename: 'x.png', mimeType: 'image/png', size: 5 }, readyCard.revision, NOW + 36),
+      'CARD_LOCKED',
+    );
+    expectCode(() => removeCardAttachment(state, 'card_1', 'att_ready', readyCard.revision, NOW + 36), 'CARD_LOCKED');
+  });
+
+  test('start snapshots include attachments while the host text call stays text-only', () => {
+    const state = emptyState();
+    createCard(state, { title: 'Visual task', prompt: 'See [shot.png]', project: DEMO_PROJECT }, { now: NOW, id: 'card_visual' });
+    let card = state.cards[0]!;
+    card = addCardAttachment(
+      state,
+      card.id,
+      { id: 'att_a', filename: 'shot.png', mimeType: 'image/png', size: 42 },
+      card.revision,
+      NOW + 1,
+    ).card;
+    applyTransition(state, card.id, 'ready', card.revision, NOW + 2);
+    card = state.cards[0]!;
+    const started = beginStart(state, card.id, card.revision, NOW + 3, 'att_start');
+    expect(started.start.attachments).toEqual([{ id: 'att_a', filename: 'shot.png', mimeType: 'image/png', size: 42 }]);
+    expect(hostStartInput(started.start)).toEqual({ projectId: 'path_demo', title: 'Visual task', prompt: 'See [shot.png]' });
+    started.start.attachments[0]!.filename = 'mutated.png';
+    expect(state.cards[0]!.attachments?.[0]?.filename).toBe('shot.png');
+  });
+
+  test('stored state round-trips attachments and rejects broken attachment records', () => {
+    const { state, card } = makeDraft();
+    addCardAttachment(state, 'card_1', { id: 'att_1', filename: 'shot.png', mimeType: 'image/png', size: 12 }, card.revision, NOW + 1);
+    const parsed = parseStoredState(JSON.parse(JSON.stringify(state)));
+    expect(parsed.cards[0]!.attachments).toEqual([{ id: 'att_1', filename: 'shot.png', mimeType: 'image/png', size: 12 }]);
+
+    const duplicate = JSON.parse(JSON.stringify(state)) as KanbanState;
+    duplicate.cards[0]!.attachments!.push({ id: 'att_1', filename: 'other.png', mimeType: 'image/png', size: 4 });
+    expect(() => parseStoredState(duplicate)).toThrow(/duplicate attachment/i);
+
+    const broken = JSON.parse(JSON.stringify(state)) as any;
+    broken.cards[0].attachments[0].size = -1;
+    expect(() => parseStoredState(broken)).toThrow(/size is invalid/i);
+
+    const badId = JSON.parse(JSON.stringify(state)) as any;
+    badId.cards[0].attachments[0].id = '../escape';
+    expect(() => parseStoredState(badId)).toThrow(/id is invalid/i);
   });
 });
 

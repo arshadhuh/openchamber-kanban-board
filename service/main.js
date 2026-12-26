@@ -315,6 +315,11 @@ var CHATS_SCOPE_LABEL = "Chats";
 var CHATS_SCOPE = { id: CHATS_SCOPE_ID, label: CHATS_SCOPE_LABEL };
 var TITLE_MAX = 200;
 var PROMPT_MAX = 64000;
+var ATTACHMENTS_MAX = 8;
+var ATTACHMENT_FILENAME_MAX = 200;
+var ATTACHMENT_MIME_MAX = 100;
+var ATTACHMENT_MAX_BYTES = 10 * 1024 * 1024;
+var ATTACHMENTS_TOTAL_MAX_BYTES = 25 * 1024 * 1024;
 var AGENT_MAX = 80;
 var VARIANT_MAX = 64;
 var PROJECT_ID_MAX = 256;
@@ -385,6 +390,35 @@ function cleanPrompt(value) {
     throw new KanbanError("VALIDATION", `Prompt must be at most ${PROMPT_MAX.toLocaleString("en-US")} characters.`, 400);
   }
   return value;
+}
+function cleanAttachmentFilename(value, fallback = "") {
+  if (typeof value !== "string")
+    throw new KanbanError("VALIDATION", "Attachment filename must be text.", 400);
+  let name = value.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\\/g, "/").split("/").pop()?.trim() ?? "";
+  if (!name || name === "." || name === "..") {
+    name = fallback.trim();
+    if (!name)
+      throw new KanbanError("VALIDATION", "Attachment filename is required.", 400);
+  }
+  if (name.length > ATTACHMENT_FILENAME_MAX) {
+    const dot = name.lastIndexOf(".");
+    const extension = dot > 0 && name.length - dot <= 16 ? name.slice(dot) : "";
+    name = `${name.slice(0, ATTACHMENT_FILENAME_MAX - extension.length).trimEnd()}${extension}`;
+  }
+  return name;
+}
+function cleanAttachmentMimeType(value) {
+  if (value === null || value === undefined)
+    return "application/octet-stream";
+  if (typeof value !== "string")
+    throw new KanbanError("VALIDATION", "Attachment type must be text.", 400);
+  const mimeType = value.trim().toLowerCase();
+  if (!mimeType)
+    return "application/octet-stream";
+  if (mimeType.length > ATTACHMENT_MIME_MAX || !/^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/.test(mimeType)) {
+    throw new KanbanError("VALIDATION", "Attachment type is invalid.", 400);
+  }
+  return mimeType;
 }
 function cleanAgent(value) {
   if (value === null || value === undefined)
@@ -587,6 +621,60 @@ function applyCardPatch(state, cardId, patch, expectedRevision, now) {
     touch(card, now);
   return { card, changed };
 }
+function addCardAttachment(state, cardId, input, expectedRevision, now) {
+  const card = requireCard(state, cardId);
+  if (card.column !== "draft") {
+    throw new KanbanError("CARD_LOCKED", "Attachments are locked. Move the card back to Draft to edit them.", 409);
+  }
+  if (expectedRevision !== undefined)
+    assertRevision(card, expectedRevision);
+  const id = typeof input.id === "string" ? input.id.trim() : "";
+  if (!id || id.length > 256 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+    throw new KanbanError("VALIDATION", "Attachment ID is invalid.", 400);
+  }
+  const filename = cleanAttachmentFilename(input.filename);
+  const mimeType = cleanAttachmentMimeType(input.mimeType);
+  if (typeof input.size !== "number" || !Number.isInteger(input.size) || input.size <= 0) {
+    throw new KanbanError("VALIDATION", "Attachment is empty.", 400);
+  }
+  if (input.size > ATTACHMENT_MAX_BYTES) {
+    throw new KanbanError("ATTACHMENT_TOO_LARGE", `Attachments can be at most ${ATTACHMENT_MAX_BYTES / (1024 * 1024)} MB each.`, 413);
+  }
+  const existing = card.attachments ?? [];
+  if (existing.some((attachment) => attachment.id === id)) {
+    throw new KanbanError("VALIDATION", "That attachment is already on this card.", 400);
+  }
+  if (existing.length >= ATTACHMENTS_MAX) {
+    throw new KanbanError("TOO_MANY_ATTACHMENTS", `A card can have at most ${ATTACHMENTS_MAX} attachments.`, 400);
+  }
+  const totalSize = existing.reduce((sum, attachment) => sum + attachment.size, 0) + input.size;
+  if (totalSize > ATTACHMENTS_TOTAL_MAX_BYTES) {
+    throw new KanbanError("ATTACHMENTS_TOO_LARGE", `Attachments can total at most ${ATTACHMENTS_TOTAL_MAX_BYTES / (1024 * 1024)} MB per card.`, 413);
+  }
+  const attachment = { id, filename, mimeType, size: input.size };
+  card.attachments = [...existing, attachment];
+  touch(card, now);
+  return { card, attachment: { ...attachment }, changed: true };
+}
+function removeCardAttachment(state, cardId, attachmentId, expectedRevision, now) {
+  const card = requireCard(state, cardId);
+  if (card.column !== "draft") {
+    throw new KanbanError("CARD_LOCKED", "Attachments are locked. Move the card back to Draft to edit them.", 409);
+  }
+  if (expectedRevision !== undefined)
+    assertRevision(card, expectedRevision);
+  const existing = card.attachments ?? [];
+  const removed = existing.find((attachment) => attachment.id === attachmentId);
+  if (!removed)
+    throw new KanbanError("NOT_FOUND", "That attachment no longer exists.", 404);
+  const next = existing.filter((attachment) => attachment.id !== attachmentId);
+  if (next.length > 0)
+    card.attachments = next;
+  else
+    delete card.attachments;
+  touch(card, now);
+  return { card, removed: { ...removed }, changed: true };
+}
 function patchFromBody(input) {
   assertAllowedKeys(input, ["expectedRevision", "title", "prompt", "project", "model", "variant", "agent"], "card update");
   const expectedRevision = readExpectedRevision(input);
@@ -636,6 +724,9 @@ function applyTransition(state, cardId, to, expectedRevision, now) {
   touch(card, now);
   return { card, changed: true };
 }
+function snapshotAttachments(attachments) {
+  return (attachments ?? []).map((attachment) => ({ ...attachment }));
+}
 function snapshotStartPayload(card, attemptId) {
   return {
     cardId: card.id,
@@ -645,7 +736,8 @@ function snapshotStartPayload(card, attemptId) {
     project: { ...card.project },
     model: card.model ? { ...card.model } : null,
     variant: card.variant,
-    agent: card.agent
+    agent: card.agent,
+    attachments: snapshotAttachments(card.attachments)
   };
 }
 function hostStartInput(payload) {
@@ -1097,6 +1189,47 @@ function storedStartAttempt(value, name) {
   }
   return { id, state, startedAt, endedAt, error };
 }
+function storedAttachments(value, name) {
+  if (value === undefined || value === null)
+    return [];
+  if (!Array.isArray(value))
+    fail(`${name} must be an array.`);
+  if (value.length > ATTACHMENTS_MAX)
+    fail(`${name} has too many attachments.`);
+  const ids = new Set;
+  const attachments = [];
+  let totalSize = 0;
+  for (let index = 0;index < value.length; index += 1) {
+    const raw = value[index];
+    const where = `${name}[${index}]`;
+    if (!isRecord(raw))
+      fail(`${where} must be an object.`);
+    const id = raw.id;
+    if (typeof id !== "string" || !id.trim() || id.length > 256 || !/^[A-Za-z0-9_-]+$/.test(id)) {
+      fail(`${where}.id is invalid.`);
+    }
+    if (ids.has(id))
+      fail(`${name} has a duplicate attachment id: ${id}.`);
+    ids.add(id);
+    let filename;
+    let mimeType;
+    try {
+      filename = cleanAttachmentFilename(raw.filename);
+      mimeType = cleanAttachmentMimeType(raw.mimeType);
+    } catch (error) {
+      fail(`${where}: ${error instanceof Error ? error.message : "invalid attachment."}`);
+    }
+    const size = raw.size;
+    if (typeof size !== "number" || !Number.isInteger(size) || size <= 0 || size > ATTACHMENT_MAX_BYTES) {
+      fail(`${where}.size is invalid.`);
+    }
+    totalSize += size;
+    if (totalSize > ATTACHMENTS_TOTAL_MAX_BYTES)
+      fail(`${name} is too large.`);
+    attachments.push({ id, filename, mimeType, size });
+  }
+  return attachments;
+}
 function storedCard(value, index) {
   const where = `cards[${index}]`;
   if (!isRecord(value))
@@ -1128,6 +1261,7 @@ function storedCard(value, index) {
     fail(`${where}.prompt is too long.`);
   if (cardColumn !== "draft" && !imported && !rawPrompt.trim())
     fail(`${where}.prompt cannot be empty outside Draft.`);
+  const attachments = storedAttachments(value.attachments, `${where}.attachments`);
   const project = storedProject(value.project, `${where}.project`);
   const model = storedModel(value.model, `${where}.model`);
   const variant = storedVariant(value.variant, `${where}.variant`);
@@ -1211,7 +1345,8 @@ function storedCard(value, index) {
     startedAt,
     doneAt,
     revision,
-    ...imported ? { imported: true } : {}
+    ...imported ? { imported: true } : {},
+    ...attachments.length > 0 ? { attachments } : {}
   };
 }
 function parseStoredState(value) {
@@ -1335,6 +1470,10 @@ async function readOpenChamberAgents(dirs = defaultAgentDirs(), configPath = def
   return [...names].sort((left, right) => left.localeCompare(right));
 }
 
+// src/service/attachments.ts
+import { mkdir, open, readFile as readFile3, rename, unlink } from "node:fs/promises";
+import { join as join3 } from "node:path";
+
 // src/service/defaults.ts
 import { readFile as readFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
@@ -1449,9 +1588,162 @@ async function readOpenChamberLocalPort(settingsPath = openChamberSettingsPath()
   }
 }
 
+// src/service/attachments.ts
+var SAFE_ATTACHMENT_ID = /^[A-Za-z0-9_-]{1,200}$/;
+function isNotFound(error) {
+  return typeof error === "object" && error !== null && error.code === "ENOENT";
+}
+function describeError(error) {
+  return error instanceof Error && error.message.trim() ? error.message.trim() : String(error);
+}
+
+class AttachmentStore {
+  dir;
+  tempCounter = 0;
+  constructor(dataDir) {
+    this.dir = join3(dataDir, "attachments");
+  }
+  filePath(id) {
+    if (!SAFE_ATTACHMENT_ID.test(id))
+      throw new Error("Invalid attachment ID.");
+    return join3(this.dir, id);
+  }
+  async write(id, bytes) {
+    const target = this.filePath(id);
+    await mkdir(this.dir, { recursive: true });
+    this.tempCounter += 1;
+    const temp = join3(this.dir, `.${id}.${process.pid}.${this.tempCounter}.tmp`);
+    let handle = null;
+    try {
+      handle = await open(temp, "wx", 384);
+      await handle.writeFile(bytes);
+      await handle.sync();
+      await handle.close();
+      handle = null;
+      await rename(temp, target);
+    } catch (error) {
+      if (handle)
+        await handle.close().catch(() => {
+          return;
+        });
+      await unlink(temp).catch(() => {
+        return;
+      });
+      throw error;
+    }
+  }
+  async read(id) {
+    return readFile3(this.filePath(id));
+  }
+  async remove(id) {
+    try {
+      await unlink(this.filePath(id));
+    } catch (error) {
+      if (!isNotFound(error))
+        throw error;
+    }
+  }
+}
+function localSessionCreateBody(start) {
+  const body = {
+    projectId: start.project.id,
+    title: start.title
+  };
+  if (start.model)
+    body.model = `${start.model.providerID}/${start.model.modelID}`;
+  if (start.variant)
+    body.variant = start.variant;
+  if (start.agent)
+    body.agent = start.agent;
+  return body;
+}
+function promptFilesFromAttachments(files) {
+  return files.map((file) => ({
+    uri: `data:${file.mimeType};base64,${Buffer.from(file.data).toString("base64")}`,
+    name: file.filename
+  }));
+}
+function localApiErrorDetail(parsed, text) {
+  if (isRecord(parsed)) {
+    const error = parsed.error;
+    if (typeof error === "string" && error.trim())
+      return error.trim();
+    if (isRecord(error) && typeof error.message === "string" && error.message.trim())
+      return error.message.trim();
+    if (typeof parsed.message === "string" && parsed.message.trim())
+      return parsed.message.trim();
+  }
+  return text.trim().slice(0, 300);
+}
+async function postLocalJson(fetchImpl, url, body, timeoutMs) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    const name = error instanceof Error ? error.name : "";
+    if (name === "TimeoutError" || name === "AbortError") {
+      throw new Error("OpenChamber's local API timed out.");
+    }
+    throw new Error(`OpenChamber's local API is unreachable: ${describeError(error)}`);
+  }
+  const text = await response.text().catch(() => "");
+  let parsed = null;
+  if (text.trim()) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!response.ok) {
+    const detail = localApiErrorDetail(parsed, text);
+    throw new Error(`OpenChamber answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+  if (text.trim() && parsed === null) {
+    throw new Error("OpenChamber returned invalid JSON from its local API.");
+  }
+  return parsed;
+}
+function createOpenChamberAttachmentSessionStarter(options = {}) {
+  const fetchImpl = options.fetch ?? fetch;
+  const settingsPath = options.settingsPath ?? openChamberSettingsPath();
+  const createTimeoutMs = options.createTimeoutMs ?? 60000;
+  const promptTimeoutMs = options.promptTimeoutMs ?? 120000;
+  return async (start, files) => {
+    const port = await readOpenChamberLocalPort(settingsPath);
+    if (port === null) {
+      throw new Error("OpenChamber desktop port is not available in settings.json.");
+    }
+    const base = `http://127.0.0.1:${port}`;
+    const created = await postLocalJson(fetchImpl, `${base}/api/openchamber/sessions`, localSessionCreateBody(start), createTimeoutMs);
+    if (!isRecord(created))
+      throw new Error("OpenChamber returned an invalid session response.");
+    const sessionId = typeof created.sessionId === "string" ? created.sessionId.trim() : "";
+    if (!sessionId)
+      throw new Error("OpenChamber returned no session ID.");
+    const directory = typeof created.directory === "string" && created.directory.length > 0 ? created.directory : null;
+    const promptBody = {
+      text: start.prompt,
+      files: promptFilesFromAttachments(files)
+    };
+    const query = directory ? `?directory=${encodeURIComponent(directory)}` : "";
+    try {
+      await postLocalJson(fetchImpl, `${base}/api/session/${encodeURIComponent(sessionId)}/prompt${query}`, promptBody, promptTimeoutMs);
+    } catch (error) {
+      throw new Error(`Session ${sessionId} was created, but its prompt with attachments could not be sent: ${describeError(error)}`);
+    }
+    return { sessionId, directory };
+  };
+}
+
 // src/service/sessions.ts
-import { readFile as readFile3 } from "node:fs/promises";
-import { dirname, join as join3 } from "node:path";
+import { readFile as readFile4 } from "node:fs/promises";
+import { dirname, join as join4 } from "node:path";
 function asTrimmedString(value) {
   return typeof value === "string" ? value.trim() : "";
 }
@@ -1472,7 +1764,7 @@ function basenameFromPath(value) {
   return parts[parts.length - 1] ?? "";
 }
 function parseSyncSettingsRecord(text, dataDir) {
-  const chatRoot = join3(dataDir, "chats");
+  const chatRoot = join4(dataDir, "chats");
   if (!text) {
     return { projects: [], sessionWorkEnabled: true, sessionWorkIncludesPinned: false, chatRoot };
   }
@@ -1705,7 +1997,7 @@ async function readOpenChamberSyncedSessions(options = {}) {
   const timeoutMs = options.timeoutMs ?? 5000;
   let settingsText = null;
   try {
-    settingsText = await readFile3(settingsPath, "utf8");
+    settingsText = await readFile4(settingsPath, "utf8");
   } catch {
     settingsText = null;
   }
@@ -1774,7 +2066,7 @@ var NEEDS_INPUT_MARK = {
   tone: "warning",
   text: "Needs input"
 };
-function describeError(error) {
+function describeError2(error) {
   if (error instanceof Error && error.message.trim())
     return error.message.trim();
   if (typeof error === "string" && error.trim())
@@ -1823,6 +2115,8 @@ class KanbanService {
   readAgents;
   markSessionWorkDone;
   readSessions;
+  attachmentStore;
+  startAttachments;
   markedSessions = new Set;
   workMarkedSessions = new Set;
   lastSessionSyncError = null;
@@ -1840,6 +2134,8 @@ class KanbanService {
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
     this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
+    this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
+    this.startAttachments = options.startAttachments ?? createOpenChamberAttachmentSessionStarter();
   }
   async init() {
     const loaded = await this.store.load(this.now());
@@ -1890,6 +2186,79 @@ class KanbanService {
       return { changed: result.changed, value: structuredClone(result.card) };
     });
     return { card };
+  }
+  async addAttachment(cardId, input) {
+    const filename = cleanAttachmentFilename(input.filename);
+    const mimeType = cleanAttachmentMimeType(input.mimeType);
+    const bytes = input.bytes;
+    if (bytes.byteLength === 0) {
+      throw new KanbanError("VALIDATION", "Attachment is empty.", 400);
+    }
+    if (bytes.byteLength > ATTACHMENT_MAX_BYTES) {
+      throw new KanbanError("ATTACHMENT_TOO_LARGE", `Attachments can be at most ${ATTACHMENT_MAX_BYTES / (1024 * 1024)} MB each.`, 413);
+    }
+    const expectedRevision = input.expectedRevision === undefined ? undefined : readExpectedRevision({ expectedRevision: input.expectedRevision });
+    const existingCard = this.store.getState().cards.find((card) => card.id === cardId);
+    if (!existingCard)
+      throw new KanbanError("NOT_FOUND", "That card no longer exists.", 404);
+    if (existingCard.column !== "draft") {
+      throw new KanbanError("CARD_LOCKED", "Attachments are locked. Move the card back to Draft to edit them.", 409);
+    }
+    const id = `att_${randomUUID()}`;
+    await this.attachmentStore.write(id, bytes);
+    try {
+      const outcome = await this.mutate((draft) => {
+        const result = addCardAttachment(draft, cardId, { id, filename, mimeType, size: bytes.byteLength }, expectedRevision, this.now());
+        return {
+          changed: result.changed,
+          value: { card: structuredClone(result.card), attachment: result.attachment }
+        };
+      });
+      return outcome;
+    } catch (error) {
+      await this.attachmentStore.remove(id).catch((removeError) => {
+        this.log(`Could not remove unused attachment ${id}: ${logError(removeError)}`);
+      });
+      throw error;
+    }
+  }
+  async removeAttachment(cardId, attachmentId, input) {
+    const body = input === undefined || input === null ? {} : requireRecord(input, "attachment delete request");
+    assertKeys(body, ["expectedRevision"], "attachment delete request");
+    const expectedRevision = Object.prototype.hasOwnProperty.call(body, "expectedRevision") ? readExpectedRevision(body) : undefined;
+    const outcome = await this.mutate((draft) => {
+      const result = removeCardAttachment(draft, cardId, attachmentId, expectedRevision, this.now());
+      return {
+        changed: result.changed,
+        value: { card: structuredClone(result.card), removed: result.removed }
+      };
+    });
+    try {
+      await this.attachmentStore.remove(outcome.removed.id);
+    } catch (error) {
+      this.log(`Could not remove attachment file ${outcome.removed.id}: ${logError(error)}`);
+    }
+    return { card: outcome.card, removedId: outcome.removed.id };
+  }
+  findAttachment(attachmentId) {
+    for (const card of this.store.getState().cards) {
+      const attachment = card.attachments?.find((entry) => entry.id === attachmentId);
+      if (attachment)
+        return { ...attachment };
+    }
+    return null;
+  }
+  async readAttachmentContent(attachmentId) {
+    const attachment = this.findAttachment(attachmentId);
+    if (!attachment)
+      throw new KanbanError("NOT_FOUND", "That attachment no longer exists.", 404);
+    try {
+      const bytes = await this.attachmentStore.read(attachmentId);
+      return { attachment, bytes };
+    } catch (error) {
+      this.log(`Could not read attachment file ${attachmentId}: ${logError(error)}`);
+      throw new KanbanError("ATTACHMENT_MISSING", `Attachment "${attachment.filename}" could not be read from the Kanban data folder.`, 404);
+    }
   }
   async transition(cardId, input) {
     const body = requireRecord(input, "transition request");
@@ -1955,10 +2324,19 @@ class KanbanService {
     if (Object.prototype.hasOwnProperty.call(body, "expectedRevision")) {
       expectedRevision = readExpectedRevision(body);
     }
-    await this.mutate((draft) => {
+    const removed = await this.mutate((draft) => {
       const result = deleteCard(draft, cardId, expectedRevision);
-      return { changed: result.changed, value: result.card.id };
+      return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (removed.attachments && removed.attachments.length > 0) {
+      await mapWithConcurrency(removed.attachments, 4, async (attachment) => {
+        try {
+          await this.attachmentStore.remove(attachment.id);
+        } catch (error) {
+          this.log(`Could not remove attachment file ${attachment.id} for deleted card ${cardId}: ${logError(error)}`);
+        }
+      });
+    }
     return { deletedId: cardId };
   }
   launchStart(start) {
@@ -1973,14 +2351,29 @@ class KanbanService {
   async runStart(start) {
     let started;
     try {
-      const result = await this.host.sessions.start(hostStartInput(start));
+      let result;
+      if (start.attachments.length > 0) {
+        const files = [];
+        for (const attachment of start.attachments) {
+          let data;
+          try {
+            data = await this.attachmentStore.read(attachment.id);
+          } catch {
+            throw new Error(`Attachment "${attachment.filename}" could not be read from the Kanban data folder.`);
+          }
+          files.push({ filename: attachment.filename, mimeType: attachment.mimeType, data });
+        }
+        result = await this.startAttachments(start, files);
+      } else {
+        result = await this.host.sessions.start(hostStartInput(start));
+      }
       const sessionId = typeof result?.sessionId === "string" ? result.sessionId.trim() : "";
       if (!sessionId)
         throw new Error("OpenChamber returned no session ID.");
       const directory = typeof result.directory === "string" && result.directory.length > 0 ? result.directory : null;
       started = { sessionId, directory };
     } catch (error) {
-      const message = describeError(error);
+      const message = describeError2(error);
       try {
         await this.mutate((draft) => {
           const result = finishStartFailure(draft, start.cardId, start.attemptId, message, this.now());
@@ -2031,7 +2424,7 @@ class KanbanService {
       syncedSessions = await this.readSessions();
       this.lastSessionSyncError = null;
     } catch (error) {
-      const message = describeError(error);
+      const message = describeError2(error);
       if (message !== this.lastSessionSyncError) {
         this.log(`Could not sync OpenChamber sessions: ${message}`);
         this.lastSessionSyncError = message;
@@ -2069,7 +2462,7 @@ class KanbanService {
         }
         return { ...candidate, status };
       } catch (error) {
-        return { ...candidate, error: describeError(error) };
+        return { ...candidate, error: describeError2(error) };
       }
     });
     const successful = checks.filter((check) => check.status !== undefined);
@@ -2125,7 +2518,7 @@ class KanbanService {
       try {
         await this.host.emit(STATE_CHANGED_TOPIC, { at: this.now() });
       } catch (error) {
-        this.log(`Could not notify open panels: ${describeError(error)}`);
+        this.log(`Could not notify open panels: ${describeError2(error)}`);
       }
     });
   }
@@ -2140,14 +2533,14 @@ class KanbanService {
           await this.host.setMark({ sessionId }, NEEDS_INPUT_MARK);
           this.markedSessions.add(sessionId);
         } catch (error) {
-          this.log(`Could not set the sidebar mark for ${sessionId}: ${describeError(error)}`);
+          this.log(`Could not set the sidebar mark for ${sessionId}: ${describeError2(error)}`);
         }
       } else {
         try {
           await this.host.setMark({ sessionId }, null);
           this.markedSessions.delete(sessionId);
         } catch (error) {
-          this.log(`Could not clear the sidebar mark for ${sessionId}: ${describeError(error)}`);
+          this.log(`Could not clear the sidebar mark for ${sessionId}: ${describeError2(error)}`);
         }
       }
     }
@@ -2164,7 +2557,7 @@ class KanbanService {
       });
       this.workMarkedSessions.add(sessionId);
     } catch (error) {
-      this.log(`Could not mark session ${sessionId} as done in OpenChamber: ${describeError(error)}`);
+      this.log(`Could not mark session ${sessionId} as done in OpenChamber: ${describeError2(error)}`);
     }
   }
   async syncDoneSessionWork() {
@@ -2413,18 +2806,18 @@ function createOpenChamberDictationTranscriber(options = {}) {
 }
 
 // src/service/store.ts
-import { mkdir, open, readFile as readFile4, rename, unlink } from "node:fs/promises";
-import { join as join4 } from "node:path";
+import { mkdir as mkdir2, open as open2, readFile as readFile5, rename as rename2, unlink as unlink2 } from "node:fs/promises";
+import { join as join5 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
     super(message);
     this.name = "StateWriteError";
   }
 }
-function describeError2(error) {
+function describeError3(error) {
   return error instanceof Error ? error.message : String(error);
 }
-function isNotFound(error) {
+function isNotFound2(error) {
   return typeof error === "object" && error !== null && error.code === "ENOENT";
 }
 
@@ -2437,7 +2830,7 @@ class StateStore {
   tempCounter = 0;
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = join4(dataDir, "state.json");
+    this.filePath = join5(dataDir, "state.json");
   }
   get storageError() {
     return this.storageProblem;
@@ -2448,15 +2841,15 @@ class StateStore {
   async load(now) {
     let raw;
     try {
-      raw = await readFile4(this.filePath, "utf8");
+      raw = await readFile5(this.filePath, "utf8");
     } catch (error) {
-      if (isNotFound(error)) {
+      if (isNotFound2(error)) {
         this.state = emptyState();
         this.storageProblem = null;
         return { interruptedIds: [], storageError: null };
       }
       this.state = emptyState();
-      this.storageProblem = `The state file could not be read (${describeError2(error)}). Writes are disabled so the file is not overwritten.`;
+      this.storageProblem = `The state file could not be read (${describeError3(error)}). Writes are disabled so the file is not overwritten.`;
       return { interruptedIds: [], storageError: this.storageProblem };
     }
     try {
@@ -2469,13 +2862,13 @@ class StateStore {
         try {
           await this.writeStateFile(state);
         } catch (error) {
-          this.storageProblem = `A start was recovered after a restart, but the change could not be saved (${describeError2(error)}). Writes are disabled so the file is not overwritten.`;
+          this.storageProblem = `A start was recovered after a restart, but the change could not be saved (${describeError3(error)}). Writes are disabled so the file is not overwritten.`;
         }
       }
       return { interruptedIds, storageError: this.storageProblem };
     } catch (error) {
       this.state = emptyState();
-      const reason = error instanceof StateFileError ? error.message : describeError2(error);
+      const reason = error instanceof StateFileError ? error.message : describeError3(error);
       this.storageProblem = `The state file could not be read (${reason}). Writes are disabled so the file is not overwritten.`;
       return { interruptedIds: [], storageError: this.storageProblem };
     }
@@ -2492,7 +2885,7 @@ class StateStore {
       try {
         await this.writeStateFile(draft);
       } catch (error) {
-        throw new StateWriteError(`Could not save the board state (${describeError2(error)}). Nothing was changed.`);
+        throw new StateWriteError(`Could not save the board state (${describeError3(error)}). Nothing was changed.`);
       }
       this.state = draft;
       return { changed: true, value: outcome.value };
@@ -2508,23 +2901,23 @@ class StateStore {
   async writeStateFile(state) {
     const json = `${JSON.stringify(state, null, 2)}
 `;
-    await mkdir(this.dataDir, { recursive: true });
+    await mkdir2(this.dataDir, { recursive: true });
     this.tempCounter += 1;
-    const tempPath = join4(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
+    const tempPath = join5(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
     let handle = null;
     try {
-      handle = await open(tempPath, "wx", 384);
+      handle = await open2(tempPath, "wx", 384);
       await handle.writeFile(json, "utf8");
       await handle.sync();
       await handle.close();
       handle = null;
-      await rename(tempPath, this.filePath);
+      await rename2(tempPath, this.filePath);
     } catch (error) {
       if (handle)
         await handle.close().catch(() => {
           return;
         });
-      await unlink(tempPath).catch(() => {
+      await unlink2(tempPath).catch(() => {
         return;
       });
       throw error;
@@ -2536,6 +2929,8 @@ class StateStore {
 var MAX_BODY_BYTES = 256 * 1024;
 var MAX_DICTATION_BYTES = 8 * 1024 * 1024;
 var MAX_DICTATION_JSON_BYTES = 12 * 1024 * 1024;
+var MAX_ATTACHMENT_JSON_BYTES = Math.ceil(ATTACHMENT_MAX_BYTES * 4 / 3) + 4096;
+var MAX_ATTACHMENT_PREVIEW_JSON_BYTES = 5 * 1024 * 1024;
 var transcribeDictationAudio = createOpenChamberDictationTranscriber();
 
 class BodyTooLargeError extends Error {
@@ -2553,6 +2948,16 @@ function sendJson(res, status, body, extraHeaders = {}) {
     ...extraHeaders
   });
   res.end(text);
+}
+function sendBytes(res, status, bytes, contentType) {
+  const body = Buffer.from(bytes);
+  res.writeHead(status, {
+    "Content-Type": contentType,
+    "Content-Length": body.byteLength,
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  res.end(body);
 }
 function isAuthorized(req, token) {
   const header = req.headers.authorization;
@@ -2680,6 +3085,115 @@ async function handleRequest(req, res, options) {
     }
     const result = await transcribeDictationAudio(audio);
     sendJson(res, 200, { ok: true, text: result.text });
+    return;
+  }
+  const cardAttachmentMatch = /^\/cards\/([^/]+)\/attachments(?:\/([^/]+))?$/.exec(path);
+  if (cardAttachmentMatch) {
+    let cardId;
+    let attachmentId;
+    try {
+      cardId = decodeURIComponent(cardAttachmentMatch[1] ?? "");
+      attachmentId = cardAttachmentMatch[2] === undefined ? undefined : decodeURIComponent(cardAttachmentMatch[2]);
+    } catch {
+      throw new KanbanError("VALIDATION", "Card or attachment ID is not valid URL encoding.", 400);
+    }
+    if (!cardId || cardId.length > 256)
+      throw new KanbanError("VALIDATION", "Card ID is invalid.", 400);
+    if (attachmentId !== undefined && (!attachmentId || attachmentId.length > 256)) {
+      throw new KanbanError("VALIDATION", "Attachment ID is invalid.", 400);
+    }
+    if (attachmentId === undefined) {
+      if (method !== "POST") {
+        methodNotAllowed(res, ["POST"]);
+        return;
+      }
+      const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+      let filename = url.searchParams.get("filename") ?? undefined;
+      let mimeType = url.searchParams.get("mimeType") ?? undefined;
+      const revisionParam = url.searchParams.get("expectedRevision");
+      let expectedRevision = revisionParam === null || revisionParam === "" ? undefined : Number(revisionParam);
+      let bytes;
+      if (contentType.startsWith("application/json")) {
+        const text = await readBody(req, MAX_ATTACHMENT_JSON_BYTES);
+        let parsed;
+        try {
+          parsed = JSON.parse(text || "null");
+        } catch {
+          throw new KanbanError("VALIDATION", "Request body must be valid JSON.", 400);
+        }
+        if (!isRecord(parsed))
+          throw new KanbanError("VALIDATION", "Attachment upload must be a JSON object.", 400);
+        for (const key of Object.keys(parsed)) {
+          if (!["filename", "mimeType", "dataBase64", "expectedRevision"].includes(key)) {
+            throw new KanbanError("VALIDATION", `Unknown field "${key}" on attachment upload.`, 400);
+          }
+        }
+        if (parsed.filename !== undefined)
+          filename = parsed.filename;
+        if (parsed.mimeType !== undefined)
+          mimeType = parsed.mimeType;
+        if (parsed.expectedRevision !== undefined)
+          expectedRevision = parsed.expectedRevision;
+        const encoded = typeof parsed.dataBase64 === "string" ? parsed.dataBase64.trim() : "";
+        if (!encoded)
+          throw new KanbanError("VALIDATION", "dataBase64 is required.", 400);
+        if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+          throw new KanbanError("VALIDATION", "dataBase64 is not valid base64.", 400);
+        }
+        bytes = Buffer.from(encoded, "base64");
+      } else {
+        bytes = await readRawBody(req, ATTACHMENT_MAX_BYTES);
+        if (mimeType === undefined || mimeType === "") {
+          const headerType = String(req.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+          if (headerType && headerType !== "application/octet-stream")
+            mimeType = headerType;
+        }
+      }
+      const result = await service.addAttachment(cardId, {
+        filename,
+        mimeType,
+        bytes,
+        expectedRevision
+      });
+      sendJson(res, 201, { ok: true, ...result });
+      return;
+    }
+    if (method !== "DELETE") {
+      methodNotAllowed(res, ["DELETE"]);
+      return;
+    }
+    const body = await readJson(req);
+    const result = await service.removeAttachment(cardId, attachmentId, body);
+    sendJson(res, 200, { ok: true, ...result });
+    return;
+  }
+  const attachmentDataMatch = /^\/attachments\/([^/]+)(\/content)?$/.exec(path);
+  if (attachmentDataMatch) {
+    if (method !== "GET") {
+      methodNotAllowed(res, ["GET"]);
+      return;
+    }
+    let attachmentId;
+    try {
+      attachmentId = decodeURIComponent(attachmentDataMatch[1] ?? "");
+    } catch {
+      throw new KanbanError("VALIDATION", "Attachment ID is not valid URL encoding.", 400);
+    }
+    if (!attachmentId || attachmentId.length > 256)
+      throw new KanbanError("VALIDATION", "Attachment ID is invalid.", 400);
+    const { attachment, bytes } = await service.readAttachmentContent(attachmentId);
+    if (attachmentDataMatch[2]) {
+      sendBytes(res, 200, bytes, attachment.mimeType);
+      return;
+    }
+    if (bytes.byteLength > MAX_ATTACHMENT_PREVIEW_JSON_BYTES) {
+      throw new KanbanError("PAYLOAD_TOO_LARGE", "Attachment is too large for inline preview.", 413);
+    }
+    sendJson(res, 200, {
+      ok: true,
+      attachment,
+      dataUrl: `data:${attachment.mimeType};base64,${bytes.toString("base64")}`
+    });
     return;
   }
   if (path === SESSION_EVENTS_PATH) {
