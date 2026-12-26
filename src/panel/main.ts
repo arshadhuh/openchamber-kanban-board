@@ -142,8 +142,22 @@ let newCardBusy = false;
 type MoveTarget = Extract<Column, 'draft' | 'ready' | 'done'>;
 type DragState = { cardId: string; targets: Column[] };
 let dragState: DragState | null = null;
-let dragFromControl = false;
 let dragEndedAt = 0;
+
+type PointerDragState = {
+  pointerId: number;
+  kind: 'pan' | 'card';
+  mode: 'pending' | 'pan' | 'move';
+  startX: number;
+  startY: number;
+  startScrollLeft: number;
+  body: HTMLElement;
+  cardId: string | null;
+  cardEl: HTMLElement | null;
+  targets: Column[];
+  captured: boolean;
+};
+let pointerDrag: PointerDragState | null = null;
 
 type Shell = {
   noticesEl: HTMLDivElement;
@@ -767,9 +781,172 @@ function clearDragUi(): void {
 
 function finishDrag(): void {
   dragState = null;
-  dragFromControl = false;
   dragEndedAt = performance.now();
   clearDragUi();
+}
+
+function isInteractiveDragTarget(target: EventTarget | null): boolean {
+  return target instanceof Element && Boolean(target.closest('button, a, input, select, textarea'));
+}
+
+function capturePointerForDrag(session: PointerDragState): void {
+  if (session.captured) return;
+  const target = session.cardEl ?? session.body;
+  try {
+    target.setPointerCapture(session.pointerId);
+    session.captured = true;
+  } catch {
+    // Synthetic or already released pointer; window listeners still finish the drag.
+  }
+}
+
+function detachPointerDragListeners(): void {
+  window.removeEventListener('pointermove', handlePointerMove);
+  window.removeEventListener('pointerup', handlePointerEnd);
+  window.removeEventListener('pointercancel', handlePointerEnd);
+}
+
+function attachPointerDragListeners(): void {
+  detachPointerDragListeners();
+  window.addEventListener('pointermove', handlePointerMove, { passive: false });
+  window.addEventListener('pointerup', handlePointerEnd);
+  window.addEventListener('pointercancel', handlePointerEnd);
+}
+
+function beginBodyPointerDrag(event: PointerEvent, body: HTMLElement): void {
+  if (event.button !== 0 || event.pointerType === 'touch' || pointerDrag) return;
+  if (event.target instanceof Element && (event.target.closest('.card') || isInteractiveDragTarget(event.target))) return;
+  // Leave the native horizontal scrollbar thumb/track alone.
+  const rect = body.getBoundingClientRect();
+  const contentBottom = rect.top + body.clientTop + body.clientHeight;
+  if (body.offsetHeight > body.clientHeight && event.clientY >= contentBottom) return;
+  pointerDrag = {
+    pointerId: event.pointerId,
+    kind: 'pan',
+    mode: 'pan',
+    startX: event.clientX,
+    startY: event.clientY,
+    startScrollLeft: body.scrollLeft,
+    body,
+    cardId: null,
+    cardEl: null,
+    targets: [],
+    captured: false,
+  };
+  capturePointerForDrag(pointerDrag);
+  attachPointerDragListeners();
+}
+
+function beginCardPointerDrag(event: PointerEvent, card: KanbanCard, targets: Column[]): void {
+  if (event.button !== 0 || event.pointerType === 'touch' || pointerDrag) return;
+  if (isInteractiveDragTarget(event.target)) return;
+  const cardEl = event.currentTarget;
+  if (!(cardEl instanceof HTMLElement)) return;
+  const body = cardEl.closest('.column-body');
+  if (!(body instanceof HTMLElement)) return;
+  pointerDrag = {
+    pointerId: event.pointerId,
+    kind: 'card',
+    mode: 'pending',
+    startX: event.clientX,
+    startY: event.clientY,
+    startScrollLeft: body.scrollLeft,
+    body,
+    cardId: card.id,
+    cardEl,
+    targets,
+    captured: false,
+  };
+  attachPointerDragListeners();
+}
+
+function handlePointerMove(event: PointerEvent): void {
+  const session = pointerDrag;
+  if (!session || event.pointerId !== session.pointerId) return;
+  const dx = event.clientX - session.startX;
+  const dy = event.clientY - session.startY;
+  if (session.mode === 'pending') {
+    if (Math.hypot(dx, dy) < 6) return;
+    const horizontal = Math.abs(dx) >= Math.abs(dy);
+    if (session.kind === 'pan' || horizontal || session.targets.length === 0) {
+      session.mode = 'pan';
+    } else {
+      session.mode = 'move';
+      if (session.cardId && session.cardEl) {
+        dragState = { cardId: session.cardId, targets: session.targets };
+        session.cardEl.classList.add('is-dragging');
+        document.body.classList.add('is-card-dragging');
+        root?.querySelectorAll<HTMLElement>('.column').forEach((section) => {
+          const column = section.dataset.column;
+          if (column && (session.targets as readonly string[]).includes(column)) section.classList.add('is-drop-target');
+        });
+      }
+    }
+    capturePointerForDrag(session);
+  }
+  if (session.mode === 'pan') {
+    if (Math.hypot(dx, dy) > 0) {
+      event.preventDefault();
+      session.body.classList.add('is-panning');
+      session.body.scrollLeft = session.startScrollLeft - dx;
+    }
+    return;
+  }
+  if (session.mode === 'move') {
+    event.preventDefault();
+    const element = document.elementFromPoint(event.clientX, event.clientY);
+    const section = element instanceof Element ? element.closest<HTMLElement>('.column') : null;
+    const column = section?.dataset.column;
+    const valid = Boolean(column && (session.targets as readonly string[]).includes(column));
+    root?.querySelectorAll<HTMLElement>('.column.is-drop-hover').forEach((node) => {
+      if (!valid || node !== section) node.classList.remove('is-drop-hover');
+    });
+    if (section && valid) section.classList.add('is-drop-hover');
+  }
+}
+
+function handlePointerEnd(event: PointerEvent): void {
+  const session = pointerDrag;
+  if (!session || event.pointerId !== session.pointerId) return;
+  let dropColumn: Column | null = null;
+  if (session.mode === 'move' && event.type !== 'pointercancel') {
+    const element = document.elementFromPoint(event.clientX, event.clientY);
+    const section = element instanceof Element ? element.closest<HTMLElement>('.column') : null;
+    const column = section?.dataset.column as Column | undefined;
+    if (column && (session.targets as readonly string[]).includes(column)) dropColumn = column;
+  }
+  const mode = session.mode;
+  pointerDrag = null;
+  detachPointerDragListeners();
+  session.body.classList.remove('is-panning');
+  document.body.classList.remove('is-card-dragging');
+  if (session.captured) {
+    try {
+      (session.cardEl ?? session.body).releasePointerCapture(session.pointerId);
+    } catch {
+      // ignore
+    }
+  }
+  if (mode === 'move') {
+    finishDrag();
+  } else if (mode === 'pan') {
+    dragEndedAt = performance.now();
+  }
+  if (dropColumn && session.cardId) {
+    const card = board.state?.cards.find((entry) => entry.id === session.cardId);
+    if (card && card.column !== dropColumn) applyCardDrop(card, dropColumn);
+  }
+}
+
+function applyCardDrop(card: KanbanCard, column: Column): void {
+  if (card.column === column) return;
+  if (card.column === 'ready' && column === 'in-progress') {
+    void handleStart(card);
+  } else if (isFailedOrInterruptedStart(card) && column === 'ready') {
+    void handleReturnToReady(card);
+  } else if (column === 'draft' || column === 'ready' || column === 'done') {
+    void handleMove(card, column);
+  }
 }
 
 function renderBoardState(kind: 'loading' | 'error'): HTMLElement {
@@ -793,11 +970,28 @@ function renderBoardState(kind: 'loading' | 'error'): HTMLElement {
   );
 }
 
+function cancelPointerDrag(): void {
+  const session = pointerDrag;
+  if (!session) return;
+  pointerDrag = null;
+  detachPointerDragListeners();
+  session.body.classList.remove('is-panning');
+  document.body.classList.remove('is-card-dragging');
+  if (session.captured) {
+    try {
+      (session.cardEl ?? session.body).releasePointerCapture(session.pointerId);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function renderBoard(): void {
   if (!shell) return;
   closeActiveMenu();
+  cancelPointerDrag();
   dragState = null;
-  dragFromControl = false;
+  clearDragUi();
   clear(shell.boardHost);
 
   if (board.status === 'loading' && !board.state) {
@@ -824,7 +1018,17 @@ function renderBoard(): void {
 
 function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
   const label = COLUMN_LABELS[column];
-  const body = h('div', { class: 'column-body' });
+  const body = h('div', {
+    class: 'column-body',
+    onPointerDown: (event) => {
+      if (event.currentTarget instanceof HTMLElement) beginBodyPointerDrag(event, event.currentTarget);
+    },
+  });
+  body.addEventListener('wheel', (event) => {
+    if (!event.shiftKey || event.deltaY === 0) return;
+    event.preventDefault();
+    body.scrollLeft += event.deltaY;
+  }, { passive: false });
   if (cards.length === 0) {
     if (column === 'draft') {
       body.append(
@@ -849,35 +1053,6 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
       class: 'column',
       'data-column': column,
       'aria-label': `${label}, ${cards.length} ${cards.length === 1 ? 'card' : 'cards'}`,
-      onDragOver: (event) => {
-        if (!dragState || !dragState.targets.includes(column)) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-        root?.querySelectorAll('.column.is-drop-hover').forEach((el) => {
-          if (el !== section) el.classList.remove('is-drop-hover');
-        });
-        section.classList.add('is-drop-hover');
-      },
-      onDragLeave: (event) => {
-        const next = event.relatedTarget;
-        if (next instanceof Node && section.contains(next)) return;
-        section.classList.remove('is-drop-hover');
-      },
-      onDrop: (event) => {
-        const active = dragState;
-        if (!active || !active.targets.includes(column)) return;
-        event.preventDefault();
-        const card = board.state?.cards.find((entry) => entry.id === active.cardId);
-        finishDrag();
-        if (!card || card.column === column) return;
-        if (card.column === 'ready' && column === 'in-progress') {
-          void handleStart(card);
-        } else if (isFailedOrInterruptedStart(card) && column === 'ready') {
-          void handleReturnToReady(card);
-        } else if (column === 'draft' || column === 'ready' || column === 'done') {
-          void handleMove(card, column);
-        }
-      },
     },
     h(
       'header',
@@ -1085,43 +1260,14 @@ function renderCard(card: KanbanCard): HTMLElement {
       'data-card-id': card.id,
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
-      draggable,
       title: cardAction
         ? draggable
-          ? 'Click to open · Drag to move'
+          ? 'Click to open · Drag sideways to scroll · Drag up/down to move'
           : card.column === 'done'
             ? 'Open card'
             : 'Edit card'
         : undefined,
-      onPointerDown: draggable
-        ? (event) => {
-            const target = event.target;
-            dragFromControl = target instanceof Element && Boolean(target.closest('button, a, input, select, textarea'));
-          }
-        : undefined,
-      onDragStart: draggable
-        ? (event) => {
-            if (dragFromControl) {
-              event.preventDefault();
-              return;
-            }
-            const transfer = event.dataTransfer;
-            if (!transfer) return;
-            dragState = { cardId: card.id, targets: moveTargets };
-            transfer.effectAllowed = 'move';
-            transfer.setData('text/plain', card.id);
-            const article = event.currentTarget as HTMLElement;
-            // Defer the fade so the browser captures a full-opacity drag image.
-            window.setTimeout(() => {
-              if (dragState?.cardId === card.id) article.classList.add('is-dragging');
-            }, 0);
-            root?.querySelectorAll<HTMLElement>('.column').forEach((section) => {
-              const column = section.dataset.column;
-              if (column && (moveTargets as readonly string[]).includes(column)) section.classList.add('is-drop-target');
-            });
-          }
-        : undefined,
-      onDragEnd: draggable ? () => finishDrag() : undefined,
+      onPointerDown: (event) => beginCardPointerDrag(event, card, moveTargets),
       onClick: cardAction
         ? (event) => {
             if (!cardAction) return;
