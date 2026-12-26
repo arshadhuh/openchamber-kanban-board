@@ -1442,6 +1442,8 @@ type EditorState = {
   conflict: boolean;
   saving: boolean;
   pickingModel: boolean;
+  closing: boolean;
+  saveTimer: number | null;
 };
 
 type EditorView = {
@@ -1460,8 +1462,6 @@ type EditorView = {
   formError: HTMLDivElement;
   formErrorText: HTMLSpanElement;
   reloadBtn: HTMLButtonElement;
-  saveBtn: HTMLButtonElement;
-  cancelBtn: HTMLButtonElement;
   closeBtn: HTMLButtonElement;
   deleteBtn: HTMLButtonElement | null;
   openSessionBtn: HTMLButtonElement | null;
@@ -1472,6 +1472,10 @@ let editor: EditorState | null = null;
 let editorView: EditorView | null = null;
 let editorKeydown: ((event: KeyboardEvent) => void) | null = null;
 let editorFocusReturn: HTMLElement | null = null;
+let editorSavePromise: Promise<boolean> | null = null;
+let editorSaveRequested = false;
+
+const EDITOR_SAVE_DELAY_MS = 600;
 
 function normalizeAgent(value: string): string | null {
   const trimmed = value.trim();
@@ -1571,6 +1575,8 @@ function openNewCardEditor(): void {
     conflict: false,
     saving: false,
     pickingModel: false,
+    closing: false,
+    saveTimer: null,
   };
   openEditorOverlay();
 }
@@ -1604,6 +1610,8 @@ function openEditorForEdit(cardId: string): void {
     conflict: false,
     saving: false,
     pickingModel: false,
+    closing: false,
+    saveTimer: null,
   };
   openEditorOverlay();
 }
@@ -1658,11 +1666,12 @@ function openEditorOverlay(): void {
       if (!editor) return;
       editor.title = (event.target as HTMLInputElement).value;
       clearEditorFieldError('title');
+      scheduleEditorSave(EDITOR_SAVE_DELAY_MS);
     },
     onKeyDown: (event) => {
-      if (event.key === 'Enter' && !event.isComposing && editor && !editor.saving) {
+      if (event.key === 'Enter' && !event.isComposing && editor && !editor.closing) {
         event.preventDefault();
-        void submitEditor();
+        void requestEditorSaveNow();
       }
     },
   });
@@ -1685,11 +1694,12 @@ function openEditorOverlay(): void {
       if (!editor || editor.column !== 'draft') return;
       editor.prompt = (event.target as HTMLTextAreaElement).value;
       clearEditorFieldError('prompt');
+      scheduleEditorSave(EDITOR_SAVE_DELAY_MS);
     },
     onKeyDown: (event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && editor && !editor.saving) {
+      if ((event.ctrlKey || event.metaKey) && event.key === 'Enter' && editor && !editor.closing) {
         event.preventDefault();
-        void submitEditor();
+        void requestEditorSaveNow();
       }
     },
   });
@@ -1726,6 +1736,7 @@ function openEditorOverlay(): void {
       if (scope) {
         editor.project = scope;
         clearEditorFieldError('project');
+        scheduleEditorSave(0);
       }
     },
   });
@@ -1765,10 +1776,11 @@ function openEditorOverlay(): void {
         class: 'btn btn-sm btn-ghost',
         type: 'button',
         onClick: () => {
-          if (!editor || editor.saving || editor.pickingModel) return;
+          if (!editor || editor.pickingModel || editor.closing) return;
           editor.model = null;
           editor.errors.model = undefined;
           syncEditorDom();
+          scheduleEditorSave(0);
         },
       },
       h('span', { text: 'Use default' }),
@@ -1792,6 +1804,7 @@ function openEditorOverlay(): void {
         editor.variant = normalizeVariant((event.target as HTMLSelectElement).value);
         clearEditorFieldError('variant');
         syncEditorDom();
+        scheduleEditorSave(0);
       },
     });
     fillVariantSelect(variantSelect, e.variant, false);
@@ -1813,6 +1826,7 @@ function openEditorOverlay(): void {
         if (!editor) return;
         editor.agent = (event.target as HTMLSelectElement).value;
         clearEditorFieldError('agent');
+        scheduleEditorSave(0);
       },
     });
     fillAgentSelect(agentSelect, e.agent, false);
@@ -1849,7 +1863,7 @@ function openEditorOverlay(): void {
 
   const closeBtn = h(
     'button',
-    { class: 'icon-btn', type: 'button', 'aria-label': 'Close editor', title: 'Close', onClick: () => { if (editor && !editor.saving) closeEditorOverlay(true); } },
+    { class: 'icon-btn', type: 'button', 'aria-label': 'Close editor', title: 'Close', onClick: () => void requestCloseEditor(true) },
     icon('close', 15),
   );
 
@@ -1903,27 +1917,14 @@ function openEditorOverlay(): void {
 
   // Deliberately a <div>, not a <form>: OpenChamber runs panels in a sandboxed
   // iframe with CSP `sandbox allow-scripts` and no allow-forms, so native form
-  // submission (and its submit event) is blocked there. Save uses a click
-  // handler and Enter is handled on the single-line inputs.
+  // submission (and its submit event) is blocked there. Edits auto-save via
+  // debounced PATCH/POST calls; closing the dialog flushes pending changes.
   const dialog = h(
     'div',
     { class: 'dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': e.mode === 'create' ? 'New card' : 'Edit card' },
     h('div', { class: 'dialog-head' }, titleField, closeBtn),
     h('div', { class: 'dialog-body' }, ...controls, retryConfirmEl, formError),
   );
-  const cancelBtn = h('button', {
-    class: 'btn btn-secondary',
-    type: 'button',
-    text: 'Cancel',
-    onClick: () => {
-      if (editor && !editor.saving) closeEditorOverlay(true);
-    },
-  });
-  const saveBtn = h('button', {
-    class: 'btn btn-primary',
-    type: 'button',
-    onClick: () => void submitEditor(),
-  });
   const openSessionBtn = editCard?.linkedSessionId
     ? h(
         'button',
@@ -1931,7 +1932,7 @@ function openEditorOverlay(): void {
           class: 'btn btn-secondary',
           type: 'button',
           onClick: () => {
-            if (!editor || editor.saving || editor.pickingModel) return;
+            if (!editor || editor.saving || editor.pickingModel || editor.closing) return;
             const card = board.state?.cards.find((entry) => entry.id === editor?.cardId);
             if (!card || !card.linkedSessionId) return;
             closeEditorOverlay(false);
@@ -1950,7 +1951,7 @@ function openEditorOverlay(): void {
           type: 'button',
           title: 'Warns first: OpenChamber may already have created a session for the failed start.',
           onClick: () => {
-            if (!editor || editor.saving || editor.pickingModel) return;
+            if (!editor || editor.saving || editor.pickingModel || editor.closing) return;
             if (retryConfirmEl) {
               retryConfirmEl.hidden = false;
               retryConfirmEl.scrollIntoView({ block: 'nearest' });
@@ -1969,7 +1970,7 @@ function openEditorOverlay(): void {
           type: 'button',
           title: 'Delete this card. The OpenChamber session is not deleted.',
           onClick: () => {
-            if (!editor || editor.saving || editor.pickingModel || !editor.cardId) return;
+            if (!editor || editor.saving || editor.pickingModel || editor.closing || !editor.cardId) return;
             const card = board.state?.cards.find((entry) => entry.id === editor?.cardId);
             if (card) {
               openDeleteDialog(card);
@@ -1985,12 +1986,14 @@ function openEditorOverlay(): void {
       )
     : null;
   const footerActions = h('div', { class: 'dialog-foot-left' }, openSessionBtn, retryBtn, deleteBtn);
-  dialog.append(h('div', { class: 'dialog-foot' }, footerActions, cancelBtn, saveBtn));
+  if (footerActions.childNodes.length > 0) {
+    dialog.append(h('div', { class: 'dialog-foot' }, footerActions));
+  }
 
   const overlay = h('div', {
     class: 'overlay',
     onPointerDown: (event) => {
-      if (event.target === overlay && editor && !editor.saving) closeEditorOverlay(true);
+      if (event.target === overlay) void requestCloseEditor(true);
     },
   });
   overlay.append(dialog);
@@ -2000,7 +2003,7 @@ function openEditorOverlay(): void {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
-      if (editor && !editor.saving) closeEditorOverlay(true);
+      void requestCloseEditor(true);
       return;
     }
     if (event.key === 'Tab') trapFocus(event, dialog);
@@ -2024,8 +2027,6 @@ function openEditorOverlay(): void {
     formError,
     formErrorText,
     reloadBtn,
-    saveBtn,
-    cancelBtn,
     closeBtn,
     deleteBtn,
     openSessionBtn,
@@ -2038,6 +2039,12 @@ function openEditorOverlay(): void {
 }
 
 function closeEditorOverlay(restoreFocus = true): void {
+  if (editor && editor.saveTimer !== null) {
+    window.clearTimeout(editor.saveTimer);
+    editor.saveTimer = null;
+  }
+  editorSavePromise = null;
+  editorSaveRequested = false;
   if (editorKeydown) {
     window.removeEventListener('keydown', editorKeydown, true);
     editorKeydown = null;
@@ -2110,18 +2117,18 @@ function syncEditorDom(): void {
   if (!editor || !editorView) return;
   const e = editor;
   const view = editorView;
-  const busy = e.saving;
+  const locked = e.closing;
   const titleEditable = e.column !== 'done';
   const promptEditable = e.column === 'draft';
   const projectEditable = e.column === 'draft' || e.column === 'ready';
   const modelAgentEditable = e.column === 'draft' || e.column === 'ready';
 
   if (view.titleInput.value !== e.title) view.titleInput.value = e.title;
-  view.titleInput.disabled = busy || !titleEditable;
+  view.titleInput.disabled = locked || !titleEditable;
   if (view.promptInput.value !== e.prompt) view.promptInput.value = e.prompt;
-  view.promptInput.readOnly = !promptEditable || busy;
+  view.promptInput.readOnly = !promptEditable || locked;
 
-  fillProjectSelect(view.projectSelect, e.project, busy || !projectEditable);
+  fillProjectSelect(view.projectSelect, e.project, locked || !projectEditable);
 
   if (modelAgentEditable) {
     const pickerAvailable = hostReady?.features?.modelPicker === true;
@@ -2132,7 +2139,7 @@ function syncEditorDom(): void {
       view.modelValue.title = e.model || e.variant ? combined : `OpenChamber default: ${combined}`;
     }
     if (view.chooseModelBtn) {
-      view.chooseModelBtn.disabled = busy || e.pickingModel || !pickerAvailable;
+      view.chooseModelBtn.disabled = e.pickingModel || locked || !pickerAvailable;
       view.chooseModelBtn.title = pickerAvailable ? '' : 'The model picker is not available in this version of OpenChamber.';
       clear(view.chooseModelBtn);
       if (e.pickingModel) {
@@ -2142,41 +2149,27 @@ function syncEditorDom(): void {
       }
     }
     if (view.useDefaultBtn) {
-      view.useDefaultBtn.disabled = busy || e.pickingModel || e.model === null;
+      view.useDefaultBtn.disabled = e.pickingModel || locked || e.model === null;
       view.useDefaultBtn.title = `Use OpenChamber's default (${defaultModelText()})`;
     }
     if (view.variantSelect) {
-      fillVariantSelect(view.variantSelect, e.variant, busy);
+      fillVariantSelect(view.variantSelect, e.variant, locked);
     }
     if (view.agentSelect) {
-      fillAgentSelect(view.agentSelect, e.agent, busy);
+      fillAgentSelect(view.agentSelect, e.agent, locked);
     }
   }
 
-  const readOnlyDone = e.mode === 'edit' && e.column === 'done';
-  view.closeBtn.disabled = busy;
-  view.cancelBtn.disabled = busy;
-  view.cancelBtn.textContent = readOnlyDone ? 'Close' : 'Cancel';
-  view.saveBtn.hidden = readOnlyDone;
-  view.saveBtn.disabled = busy || e.pickingModel;
+  view.closeBtn.disabled = locked || e.pickingModel;
   for (const actionBtn of [view.openSessionBtn, view.retryBtn, view.deleteBtn]) {
-    if (actionBtn) actionBtn.disabled = busy || e.pickingModel;
-  }
-  clear(view.saveBtn);
-  if (busy) {
-    view.saveBtn.append(
-      h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }),
-      h('span', { text: e.mode === 'create' ? 'Creating…' : 'Saving…' }),
-    );
-  } else {
-    view.saveBtn.append(h('span', { text: e.mode === 'create' ? 'Create card' : 'Save changes' }));
+    if (actionBtn) actionBtn.disabled = e.saving || e.pickingModel || locked;
   }
   refreshEditorErrors();
 }
 
 async function chooseModelForEditor(): Promise<void> {
   const e = editor;
-  if (!e || e.saving || e.pickingModel) return;
+  if (!e || e.pickingModel || e.closing) return;
   if (hostReady?.features?.modelPicker !== true) {
     e.errors.model = "The model picker isn't available in this version of OpenChamber.";
     refreshEditorErrors();
@@ -2185,12 +2178,14 @@ async function chooseModelForEditor(): Promise<void> {
   e.pickingModel = true;
   e.errors.model = undefined;
   syncEditorDom();
+  let pickedModel = false;
   try {
     const picked = await host.pickModel({ ...(e.model ? { current: e.model } : {}) });
     if (editor !== e) return;
     if (picked) {
       e.model = { providerID: picked.providerID, modelID: picked.modelID };
       e.errors.model = undefined;
+      pickedModel = true;
     }
   } catch (error) {
     if (editor !== e) return;
@@ -2199,6 +2194,7 @@ async function chooseModelForEditor(): Promise<void> {
     if (editor === e) {
       e.pickingModel = false;
       syncEditorDom();
+      if (pickedModel) scheduleEditorSave(0);
     }
   }
 }
@@ -2268,6 +2264,8 @@ async function reloadEditorLatest(): Promise<void> {
     conflict: false,
     saving: false,
     pickingModel: false,
+    closing: false,
+    saveTimer: null,
   };
   // The dialog layout depends on the column (editable model/agent vs locked
   // fields), so rebuild it when the column changed; otherwise refresh values in place.
@@ -2279,43 +2277,11 @@ async function reloadEditorLatest(): Promise<void> {
   }
 }
 
-async function submitEditor(): Promise<void> {
-  const e = editor;
-  if (!e || e.saving) return;
-  const errors = validateEditor(e);
-  e.errors = errors;
-  if (Object.keys(errors).length > 0) {
-    e.conflict = false;
-    syncEditorDom();
-    return;
-  }
+// ---------------------------------------------------------------------------
+// Editor auto-save
+// ---------------------------------------------------------------------------
 
-  if (e.mode === 'create') {
-    e.saving = true;
-    e.errors = {};
-    syncEditorDom();
-    try {
-      await api('POST', '/cards', {
-        title: e.title,
-        prompt: e.prompt,
-        project: { id: e.project.id, label: e.project.label },
-        model: e.model ? { providerID: e.model.providerID, modelID: e.model.modelID } : null,
-        variant: normalizeVariant(e.variant),
-        agent: normalizeAgent(e.agent),
-      });
-      closeEditorOverlay(false);
-      await reloadState();
-    } catch (error) {
-      if (editor !== e) return;
-      e.saving = false;
-      e.errors = { form: errorText(error) };
-      if (error instanceof ApiError && error.status === 0) await reloadState();
-      if (editor === e) syncEditorDom();
-    }
-    return;
-  }
-
-  if (e.cardId === null || e.expectedRevision === null) return;
+function editorChanges(e: EditorState): Record<string, unknown> {
   const changes: Record<string, unknown> = {};
   if (e.column !== 'done' && e.title.trim() !== e.original.title) changes.title = e.title.trim();
   if (e.column === 'draft' && e.prompt !== e.original.prompt) changes.prompt = e.prompt;
@@ -2331,10 +2297,76 @@ async function submitEditor(): Promise<void> {
   if ((e.column === 'draft' || e.column === 'ready') && normalizeAgent(e.agent) !== normalizeAgent(e.original.agent ?? '')) {
     changes.agent = normalizeAgent(e.agent);
   }
+  return changes;
+}
 
-  if (Object.keys(changes).length === 0) {
-    closeEditorOverlay(true);
-    return;
+function applySavedCardToEditor(e: EditorState, card: KanbanCard): void {
+  const project = { ...card.project };
+  e.expectedRevision = card.revision;
+  e.column = card.column;
+  e.original = {
+    title: card.title,
+    prompt: card.prompt,
+    projectId: project.id,
+    projectLabel: project.label,
+    model: card.model ? { ...card.model } : null,
+    variant: card.variant,
+    agent: card.agent,
+  };
+}
+
+function scheduleEditorSave(delay: number): void {
+  const e = editor;
+  if (!e || e.closing) return;
+  if (e.saveTimer !== null) window.clearTimeout(e.saveTimer);
+  e.saveTimer = window.setTimeout(() => {
+    if (editor !== e) return;
+    e.saveTimer = null;
+    void requestEditorSaveNow();
+  }, delay);
+}
+
+function requestEditorSaveNow(): Promise<boolean> {
+  editorSaveRequested = true;
+  if (editorSavePromise) return editorSavePromise;
+  const run = (async (): Promise<boolean> => {
+    let ok = true;
+    for (;;) {
+      editorSaveRequested = false;
+      const e = editor;
+      if (!e) break;
+      ok = await performEditorSave(e);
+      if (!ok) break;
+      if (!editorSaveRequested) break;
+    }
+    return ok;
+  })();
+  editorSavePromise = run;
+  const clear = (): void => {
+    if (editorSavePromise === run) editorSavePromise = null;
+  };
+  run.then(clear, clear);
+  return run;
+}
+
+async function performEditorSave(e: EditorState): Promise<boolean> {
+  if (editor !== e) return true;
+  if (e.saveTimer !== null) {
+    window.clearTimeout(e.saveTimer);
+    e.saveTimer = null;
+  }
+  const errors = validateEditor(e);
+  if (Object.keys(errors).length > 0) {
+    e.errors = errors;
+    e.conflict = false;
+    syncEditorDom();
+    return false;
+  }
+  if (e.mode === 'create') {
+    if (!e.title.trim() && !e.prompt.trim()) return true;
+  } else {
+    if (e.cardId === null || e.expectedRevision === null) return true;
+    if (Object.keys(editorChanges(e)).length === 0) return true;
   }
 
   e.saving = true;
@@ -2342,21 +2374,69 @@ async function submitEditor(): Promise<void> {
   e.conflict = false;
   syncEditorDom();
   try {
-    await api('PATCH', `/cards/${encodeURIComponent(e.cardId)}`, {
-      expectedRevision: e.expectedRevision,
-      ...changes,
-    });
-    closeEditorOverlay(false);
-    await reloadState();
+    if (e.mode === 'create') {
+      const res = await api<{ card: KanbanCard }>('POST', '/cards', {
+        title: e.title,
+        prompt: e.prompt,
+        project: { id: e.project.id, label: e.project.label },
+        model: e.model ? { providerID: e.model.providerID, modelID: e.model.modelID } : null,
+        variant: normalizeVariant(e.variant),
+        agent: normalizeAgent(e.agent),
+      });
+      if (editor === e) {
+        e.mode = 'edit';
+        e.cardId = res.card.id;
+        applySavedCardToEditor(e, res.card);
+        syncEditorDom();
+      }
+    } else {
+      const changes = editorChanges(e);
+      const res = await api<{ card: KanbanCard }>('PATCH', `/cards/${encodeURIComponent(e.cardId!)}`, {
+        expectedRevision: e.expectedRevision,
+        ...changes,
+      });
+      if (editor === e) {
+        applySavedCardToEditor(e, res.card);
+        syncEditorDom();
+      }
+    }
   } catch (error) {
-    if (editor !== e) return;
-    e.saving = false;
-    e.errors = { form: errorText(error) };
-    e.conflict = error instanceof ApiError
-      && (error.code === 'REVISION_CONFLICT' || error.code === 'CARD_LOCKED' || error.code === 'NOT_FOUND');
-    if (error instanceof ApiError && (e.conflict || error.status === 0)) await reloadState();
-    if (editor === e) syncEditorDom();
+    const apiError = error instanceof ApiError ? error : null;
+    if (editor === e) {
+      if (e.saveTimer !== null) {
+        window.clearTimeout(e.saveTimer);
+        e.saveTimer = null;
+      }
+      e.errors = { form: errorText(error) };
+      e.conflict = Boolean(
+        apiError && (apiError.code === 'REVISION_CONFLICT' || apiError.code === 'CARD_LOCKED' || apiError.code === 'NOT_FOUND'),
+      );
+    }
+    if (apiError && ((editor === e && e.conflict) || apiError.status === 0)) await reloadState();
+    return false;
+  } finally {
+    if (editor === e) {
+      e.saving = false;
+      syncEditorDom();
+    }
   }
+  if (editor === e) await reloadState();
+  return true;
+}
+
+async function requestCloseEditor(restoreFocus = true): Promise<void> {
+  const e = editor;
+  if (!e || e.closing || e.pickingModel) return;
+  e.closing = true;
+  syncEditorDom();
+  const ok = await requestEditorSaveNow();
+  if (editor !== e) return;
+  if (!ok) {
+    e.closing = false;
+    syncEditorDom();
+    return;
+  }
+  closeEditorOverlay(restoreFocus);
 }
 
 // ---------------------------------------------------------------------------
