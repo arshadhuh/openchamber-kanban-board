@@ -1,0 +1,234 @@
+# AGENTS.md — Kanban Board for OpenChamber
+
+Technical reference and working notes for coding agents and contributors. The README is the short, persuasive, user-facing landing page. Keep it scannable and benefit-led; put detailed internals here.
+
+## Working rules
+
+- Ask the user for explicit permission before running `bun run build`. It overwrites the committed bundles `panel/main.js` and `service/main.js`.
+- Typecheck, unit tests, smoke tests, and package checks can run freely.
+- Commit directly on `main` with detailed conventional commit messages. Push only when asked.
+- After source changes that affect the panel or service, rebuild the bundles (with permission) and commit `panel/main.js` and `service/main.js` with the source change.
+- Update `README.md` when user-facing behavior, setup, or limits change. Update `AGENTS.md` for architecture, API, storage, and contributor details.
+- Keep the user-facing screenshots in `docs/screenshots/` current with the built panel (dark theme, real UI).
+- `.scratch/` is ignored and untracked. On the author's machine it holds the local mock-host browser harness used to verify the panel and produce screenshots; do not commit it.
+
+## Project overview
+
+Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-board`) with a loopback service process. It turns prompt ideas into real OpenChamber sessions and tracks cards across all projects on one board:
+
+**Draft → Ready → In Progress → Review → Done**
+
+- Every card carries its own project scope (`openchamber:chats` or an added project). There is no board-level project selector; changing a chip never moves an existing session.
+- OpenChamber session state is mirrored both ways (see Sidebar sync).
+- The service persists state to one atomic JSON file and talks to OpenChamber's local desktop API for session starts with attachments, model metadata, dictation, project registration, In work marks, and session sync.
+
+## Repository layout
+
+- `src/shared/domain.ts` — pure rules: state machine, locking, validation, event mapping, reconciliation mapping, sidebar sync, stored-state validation. No Node or DOM APIs.
+- `src/service/` — loopback service:
+  - `main.ts` — env validation, service host, startup, shutdown.
+  - `app.ts` — `KanbanService`: card CRUD, start/retry/return flows, marks, reconcile, sidebar sync, model catalog cache, effects/background tasks.
+  - `http.ts` — loopback HTTP routes and error mapping.
+  - `store.ts` — `state.json` load/save, atomic writes (temp file + rename), serialized mutations, corruption refusal.
+  - `attachments.ts` — attachment file storage and local-API session start with file parts.
+  - `work.ts` — marks a linked session done in OpenChamber's In work list.
+  - `sessions.ts` — reads OpenChamber sessions and projects for sidebar sync.
+  - `models.ts` — reads and compacts OpenChamber's model catalog.
+  - `projects.ts` — adds a project folder through OpenChamber's local API.
+  - `dictation.ts` — proxies recorded audio to OpenChamber's dictation WebSocket.
+  - `defaults.ts` — reads OpenChamber defaults/agents/settings; desktop port parsing.
+  - `agents.ts` — discovers agents from OpenCode config files.
+- `src/panel/` — `main.ts` (panel UI/state), `dom.ts` (DOM helpers, icons, anchored menus).
+- `panel/` — committed built bundles and static assets the extension serves (`main.js`, `index.html`, `styles.css`, icons).
+- `service/` — committed built service bundle (`main.js`).
+- `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`.
+- `scripts/` — `build.ts` (guest bundle builds), `smoke.ts` (end-to-end loopback service smoke test with mock host/local API, sections 1–14).
+- `docs/screenshots/` — README screenshots generated from the current built panel in the mock harness.
+- `AGENTS.md` — this file. `README.md` — user-facing page. `.github/workflows/check.yml` — CI typecheck, unit tests, package check, smoke.
+
+## Commands
+
+```bash
+bun install
+bun run typecheck     # tsc --noEmit
+bun test src test     # unit tests
+bun run build         # bundles panel/main.js and service/main.js (ask permission)
+bun run check         # openchamber-guest-check
+bun run smoke         # built service on loopback with a mock OpenChamber host
+bun run verify        # typecheck, tests, build, check, smoke (includes build)
+```
+
+The repository does not commit a browser harness. On the author's machine an ignored `.scratch/ui-harness/` folder provides focused browser tests and screenshot generation. When present, run from that directory:
+
+```bash
+bun run add-project-test.mjs
+bun run composer-test.mjs
+bun run autosave-test.mjs
+bun run attachments-test.mjs
+bun run dictation-test.mjs
+bun run docs-shots.mjs   # regenerate docs/screenshots from the built panel (if present)
+```
+
+## Core domain rules
+
+- **Columns:** `draft`, `ready`, `in-progress`, `review`, `done`.
+- **Manual moves:** Draft → Ready, Ready → Draft, Review → Done, Ready → In Progress (starts a session via `start`), and failed/interrupted In Progress → Ready (`return-to-ready`). Moving to Ready requires a title, a non-empty prompt, and an available project chip (unless the card is imported). Prompt locks when the card enters Ready. Project/model/variant/agent lock once work starts; returning a failed/interrupted card to Ready re-enables project/model/agent edits, while the prompt stays locked until it returns to Draft.
+- **Click behavior:** Draft/Ready cards and unlinked cards open the card modal. Linked In Progress, Review, and Done cards open their OpenChamber session directly.
+- **Done:** Review → Done is manual and final. It marks the linked session done in OpenChamber's In work list. Events and reconciliation never move Done cards; sidebar sync may move a Done card back to Review if its session re-enters In work. Done cards are read-only and never show Model or model/agent settings.
+- **Start:** dragging Ready → In Progress creates an in-flight attempt and replies `202` before launching the host call. A card with attachments uses the local desktop API (create session, then send prompt with files); text-only cards use guest `sessions.start`. Title stays editable until Done; everything else is frozen.
+- **Start failures:** a failed start leaves the card In Progress with a **Start failed** badge/error. `retry-start` warns first because OpenChamber may have created a session the card never learned about. `return-to-ready` clears the failure and unlocks project/model/agent edits (prompt stays locked). Interrupted attempts after service restart show **Start interrupted** and wait for the user. Nothing retries automatically.
+- **Events:** `question-asked` / `permission-asked` → Review · Needs input (+ sidebar warning mark); `turn-finished` → Review · Finished; `turn-failed` → Review · Failed; `turn-started` on a Review card → In Progress. While in Review, events can update the reason, but only a new turn changes the column. Moving to Review never stops, pauses, or archives the session.
+- **Sidebar marks:** one `Needs input` warning mark remains on a session while any linked card in Review · Needs input points to it. Marks are rebuilt on service start and on open/reconcile; they live only while the service process runs.
+- **Reconciliation:** runs once on service start and once whenever the board opens (no timers/polling). Checks linked In Progress / Review cards with `sessions.status`: `waiting` → Review · Needs input; `busy` → Review card moves to In Progress; `idle` → In Progress moves to Review · Finished and Review · Needs input moves to Finished. Failed checks leave cards unchanged and show a notice with **Check again**.
+- **Auto-save:** the modal has no Save/Cancel buttons. Text edits debounce 600 ms; project/model/thinking/agent selections save immediately. X, Esc, or outside click flushes pending edits first. New cards auto-create once title, prompt, or an attachment has content; a blank new modal creates nothing. Editing an existing card shows Saving…/Saved and Delete in the footer. Conflicts offer **Reload latest**.
+
+## Sidebar sync
+
+Mirrors OpenChamber's sidebar session state across all projects; backfills on reconcile and follows changes while the board is open. Rules mirror OpenChamber's In work/Done behavior:
+
+- In work (`open`) sessions import as cards in Review initially; reconciliation then moves busy ones to In Progress and waiting ones to Review · Needs input. Marked-done (`done`) sessions import into Done.
+- Existing linked cards follow the same state. A Done card moves back to Review · Finished when its session re-enters In work (new message or **Track as in work**). Reopening a marked-done session moves its card back; archiving or deleting it removes an auto-imported card.
+- Matching OpenChamber's In work rule, chat sessions, child sessions, archived sessions, untracked sessions, and pinned sessions (unless `sessionWorkIncludesPinned` is on) are skipped. When `sessionWorkEnabled` is off, no In work sessions are imported.
+- Auto-imported cards are flagged `imported: true` in state, may have an empty prompt, and have no prompt field in the editor. Their title, model, and agent are captured at import; later session renames or model switches do not rewrite the card. Deleting an auto-imported card does not delete the session; it can return on a later reconcile while the session is still In work or done.
+- Board-created cards are never auto-removed by sync. If their linked session is deleted from OpenChamber, the card remains on the board.
+- Imported sessions map to board projects by OpenChamber's project list and `settings.json` project paths (worktrees map to their project root; chat directories map to Chats; unknown paths get a `path_<base64url>` project id).
+- Live updates rely on the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms), so a closed board catches up on its next reconcile.
+- Reads sessions and projects from the local desktop API (`GET /api/session` with cursor pagination and `GET /api/project`) plus `projects`, `sessionWorkEnabled`, and `sessionWorkIncludesPinned` from `settings.json`. If the local API is unavailable or password-protected, sync is skipped and logged once per error; board-created cards keep working.
+
+## Model catalog, Thinking, agents, defaults
+
+- Default model/thinking/agent values come from `~/.config/openchamber/settings.json` (`defaultModel` / `defaultVariant` / `defaultAgent`). If unreadable or unset, UI falls back to "OpenChamber default" (or `default` for thinking).
+- Model metadata comes from the local API: `GET /api/model` and `GET /api/model/default`, reduced to `modelCatalog: { defaultModel, variants: Record<provider/model, string[]> }` returned with `GET /state`. Cached for 60 s with a 20 s failure cooldown and stale fallback. If unreachable, `modelCatalog` is empty and the Thinking menu falls back to `default/none/low/high/max` without blocking edits.
+- Effective Thinking model resolves from the card model override, else `board.defaults.model`, else the catalog default. Known empty variants are distinct from unknown models.
+- Models with no thinking levels show only `default` plus a disabled "No thinking levels for this model" item. Opening the modal, picking a model, resetting the model, or refreshing state resets any saved thinking value the resolved model does not support and auto-saves it.
+- Agents are discovered from `~/.config/opencode/agents`, `~/.config/opencode/agent`, and inline `opencode.json` `agent`/`agents` entries; subagent-only, hidden, or disabled entries are skipped. Display names: built-ins `build` → **Build**, `plan` → **Plan**, `general` → **General**, `explore` → **Explore**; custom names such as `ask` stay as-is. Underlying values stay lowercase. Unknown agents already on a card still display and make start fail cleanly.
+- Agent, Thinking, Project, and model menus use the panel's dark anchored menu (`toggleAnchoredMenu`), not native `<select>`. Menus support colored dots, checkmarks, `ariaLabel`, Escape before modal, Tab focus restore, Arrow/Home/End. Focus trap skips while `.kb-menu` is open.
+- There is no extension-managed default model/agent and no "Save as default" control. Unset card values are omitted at start so OpenChamber applies its own defaults.
+- Card faces shorten Draft/Ready model labels to the last ID segment (`deepseek-v4.1-flash-1214 / max`); the modal shows full `provider/model` and thinking. In Progress/Review/Done cards hide the Model field and model/agent controls.
+- OpenChamber's model picker follows the currently open project, not necessarily the card's chip. A model unavailable in the target project fails at start and the card can return to Ready.
+
+## Attachments
+
+- Draft-only editing; locked on Ready and later. Limits: 8 files per card, 10 MiB each, 25 MiB total. PNG/JPEG/GIF/WebP/AVIF get thumbnails; other files show a file icon. Files are sent as OpenCode file parts with their filename.
+- Attach button sits in composer toolbar below prompt next to Dictate; picking files inserts `[filename]` markers at cursor (with spacing). Pasting images attaches them and inserts markers; if clipboard has text too, text is inserted above markers. Removing a chip removes its marker from the prompt.
+- File bytes live in `OPENCHAMBER_SERVICE_DATA_DIR/attachments/<attachmentId>`; only `{ id, filename, mimeType, size }` is stored in `state.json`. Removing an attachment or deleting its card removes the file.
+- Panel uploads via `host.serviceRequest` bytes (base64 JSON fallback for small files) and reads previews from `GET /attachments/:id/content`, with `GET /attachments/:id` data-URL fallback for files ≤5 MiB if host service bytes are unavailable.
+- A card with attachments cannot use text-only guest `sessions.start`. The service calls the local desktop API: `POST /api/openchamber/sessions` without prompt (title, project, overrides) then `POST /api/session/<sessionId>/prompt?directory=…` with `{ text, files: [{ uri: data:<mime>;base64,…, name: filename }] }`. If session creation succeeds but sending files fails, the card shows **Start failed** naming the session (so Retry start's warning applies). Cards without attachments still use guest `sessions.start`.
+
+## Dictation
+
+- Draft/new-card only. Button in composer toolbar; uses OpenChamber's microphone sharing (`host.openMicrophone`) and OpenChamber's own speech-to-text settings (`dictationEnabled`, `sttProvider`, `sttLanguage`, `sttLocalModel`, `sttOpencodeModel`, related keys).
+- Panel records microphone stream and converts to 16 kHz mono PCM16 in the browser; service streams it to OpenChamber over `ws://127.0.0.1:<desktopLocalPort>/api/dictation/ws` using the same `start` / `chunk` / `finish` protocol as OpenChamber's dictation UI. Wait for `final { text }`; errors (`model_download_in_progress`, `stt_not_configured`, etc.) map to clear messages.
+- No live partial text; transcript inserts once at cursor/selection with spacing, then auto-saves. Shows live elapsed timer/status; auto-stops at 2 minutes. Esc cancels dictation before closing modal; closing modal cancels recording. No second speech model or speech API key is bundled or called.
+- No dictation button on Ready+ cards (locked prompt) or imported cards (no prompt field).
+
+## Adding a project from the modal
+
+- `+` button (`#kb-add-project`) sits in `.project-picker-row` beside the Project chip (`#kb-project`), enabled only on Draft/Ready and locks once work starts.
+- Opens inline `#kb-project-add-panel` with folder path input (`#kb-project-add-input`), Cancel, Add project; Enter submits; Esc/Cancel closes only the panel; errors stay inline; busy state disables controls.
+- Panel calls service `POST /projects/add`; service calls OpenChamber local API `POST /api/openchamber/directory` with `{ path }`. Response carries `{ success, path, settings }`; service returns `{ ok: true, path, project: { id, label, directory } }` using the matching row from `settings.projects` or a `path_<base64url>` fallback. Panel refreshes `host.listProjects()`, selects the new project on the card, and auto-saves without creating a blank card.
+- Inline path input is used instead of OpenChamber's directory-explorer dialog because the guest SDK only exposes reading projects and the host dialog belongs to the host window. If local API is unreachable or protected by UI password, panel shows the error and leaves the card unchanged.
+
+## Marking Done in OpenChamber
+
+- OpenChamber stores In work state in session metadata (`openchamber.work`). OpenChamber 2.12 has no guest host call for writing it, so the service posts the Mark done metadata patch to the local desktop API: `POST http://127.0.0.1:<desktopLocalPort>/api/openchamber/sessions/:sessionId/metadata` with `{ patch: { openchamber: { work: { state: 'done', doneAt, suggestDoneAt: null } } }, directory? }` when a card moves to Done and for Done cards not yet marked during reconcile.
+- `desktopLocalPort` comes from OpenChamber's `settings.json`; `OPENCHAMBER_DATA_DIR` overrides the data directory when set. If local API is unreachable or password-protected, card still moves and failure is only logged; Done cards are retried once per service run.
+
+## UI implementation notes
+
+- Panel runs in a sandboxed iframe (`sandbox allow-scripts`, no `allow-forms`). Dialogs use `<div role="dialog">`, button click handlers, and Enter handlers on single-line inputs; never native `<form>` submission.
+- Modal ("Option A · Composer"): borderless headline title input (`Session Title`, no dialog heading/subtitle/body title), Project chip below title, prompt composer as primary canvas with attachments inside and Attach/Dictate in its footer, one-row `Agent | Model | Thinking` config strip, Model stacks below Agent/Thinking at `max-width: 520px`. Footer shows Saved/Delete for edit cards; no Save/Cancel buttons.
+- Board gallery: each section is one horizontal row of fixed 230px cards that never wrap. Drag sideways on card/row to scroll, horizontal scrollbar under row, Shift+wheel scrolls. Drag a card up/down onto another section to move. No card-face action buttons; Delete/Open session live in the modal (Open session direct on linked In Progress/Review/Done click).
+- Card faces: Draft shows prompt preview (or "No prompt yet"); Draft/Ready show model + agent; In Progress/Review/Done hide model; Review shows reason badge; attachment paperclip count appears when files exist.
+- Auto-save request conflicts/state checks: card mutations send `expectedRevision`; conflicts show **Reload latest**. Delete confirms first and never deletes sessions.
+
+## Storage
+
+One versioned JSON file, `state.json`, lives in `OPENCHAMBER_SERVICE_DATA_DIR`. Writes are atomic (temp file + rename) and serialized. If the file cannot be read or validated, service refuses writes and shows the error rather than overwriting it. Attachment bytes live in `<dataDir>/attachments/<id>`.
+
+Global state (schema version 1):
+
+- `schemaVersion`: `1`
+- `lastUsedProject`: `{ id, label } | null`
+- `cards`: newest first
+
+Per card:
+
+- `id`, `title`, `prompt`, `column` (`draft` | `ready` | `in-progress` | `review` | `done`)
+- `project`: `{ id, label }` (cached label; Chats id is `openchamber:chats`)
+- `model`: `{ providerID, modelID } | null`
+- `variant`: `string | null` (thinking level)
+- `agent`: `string | null`
+- `linkedSessionId`, `linkedDirectory`, `linkedAt`
+- `reviewReason`: `'needs-input' | 'finished' | 'failed' | null`
+- `startAttempt`: `{ id, state: 'starting' | 'failed' | 'interrupted', startedAt, endedAt?, error? } | null`
+- `createdAt`, `updatedAt`, `startedAt`, `doneAt`, `revision`
+- `attachments`: `[{ id, filename, mimeType, size }]` (omitted when empty; at most 8; bytes in `<dataDir>/attachments/<id>`)
+- `imported: true` (only on cards auto-imported from OpenChamber sidebar session state; omitted otherwise; imported cards may have empty prompt)
+
+## Service API
+
+The service listens on `127.0.0.1:$OPENCHAMBER_SERVICE_PORT` and requires `Authorization: Bearer $OPENCHAMBER_SERVICE_TOKEN` on every request, including `/health`. The panel reaches it only through `host.serviceRequest`.
+
+| Method & path | Body | Result |
+| --- | --- | --- |
+| `GET /health` | — | `200 { ok: true, storage: 'ok' \| 'error' }` |
+| `GET /state` | — | `200 { ok: true, state, storageError, defaults: { model, variant, agent }, agents: string[], modelCatalog: { defaultModel, variants } }` |
+| `POST /cards` | `{ title?, prompt?, project?, model?, variant?, agent? }` | `201 { ok: true, card }` |
+| `PATCH /cards/:id` | `{ expectedRevision, title?, prompt?, project?, model?, variant?, agent? }` | `200 { ok: true, card }` |
+| `POST /cards/:id/transition` | `{ expectedRevision, to: 'ready' \| 'draft' \| 'done' }` | `200 { ok: true, card }` |
+| `POST /cards/:id/start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` — host call runs after reply |
+| `POST /cards/:id/retry-start` | `{ expectedRevision }` | `202 { ok: true, card, attemptId }` |
+| `POST /cards/:id/return-to-ready` | `{ expectedRevision }` | `200 { ok: true, card }` |
+| `DELETE /cards/:id` | optional `{ expectedRevision }` | `200 { ok: true, deletedId }` — also removes attachment files |
+| `POST /cards/:id/attachments` | query `filename`, `mimeType`, optional `expectedRevision` + raw bytes (≤10 MiB), or JSON `{ filename, mimeType, dataBase64, expectedRevision? }` | `201 { ok: true, card, attachment }` — Draft only |
+| `DELETE /cards/:id/attachments/:attachmentId` | optional `{ expectedRevision }` | `200 { ok: true, card, removedId }` — Draft only; removes file |
+| `GET /attachments/:id/content` | — | `200` raw bytes with attachment `Content-Type` |
+| `GET /attachments/:id` | — | `200 { ok: true, attachment, dataUrl }` for files ≤5 MiB (inline preview fallback) |
+| `POST /projects/add` | `{ path }` | `200 { ok: true, path, project: { id, label, directory } }` — adds folder to OpenChamber projects via local API |
+| `POST /reconcile` | — | `200 { ok: true, checked, changed, changedIds, errors, notice }` |
+| `POST /dictation/transcribe` | raw `audio/pcm;rate=16000;bits=16` bytes (≤8 MiB), or `{ audioBase64 }` JSON (≤12 MiB) | `200 { ok: true, text }` |
+| `POST /session-events` | OpenChamber session event wire body | `200 { ok: true }` or `200 { ok: false, error }`; malformed body `400` |
+
+Errors use `{ ok: false, code, error }`:
+
+- `400` validation (`VALIDATION`, `TOO_MANY_ATTACHMENTS`)
+- `404` missing card/attachment (`NOT_FOUND`, `ATTACHMENT_MISSING`)
+- `409` conflicts/locks (`REVISION_CONFLICT`, `CARD_LOCKED`, `INVALID_TRANSITION`, `START_IN_FLIGHT`, `ALREADY_STARTED`, `STATE_UNREADABLE`, `DICTATION_DISABLED`, `DICTATION_NOT_CONFIGURED`)
+- `413` oversized body/attachment (`PAYLOAD_TOO_LARGE`, `ATTACHMENT_TOO_LARGE`, `ATTACHMENTS_TOO_LARGE`)
+- `500` storage write failure / internal error
+- `502`/`503`/`504` for OpenChamber failures and timeouts (`PROJECT_ADD_FAILED`, `DICTATION_FAILED`, `DICTATION_UNAVAILABLE`, `DICTATION_MODEL_DOWNLOADING`, `DICTATION_TIMEOUT`)
+
+## OpenChamber host and local API calls
+
+The service uses `createServiceHost({ env })` for:
+
+- `sessions.start({ projectId, title, prompt, model?, variant?, agent? })` — background call while a card without attachments is Starting. `model` is `providerID/modelID` only when overridden; `variant` and `agent` only when set. `projectId` is `openchamber:chats` for Chats.
+- `sessions.status(sessionId)` — reconciliation only.
+- `setMark({ sessionId }, { icon: 'question-line', tone: 'warning', text: 'Needs input' } | null)`.
+- `emit('state-changed', { at })` — open panels reload `/state`.
+
+Local desktop API calls (base `http://127.0.0.1:<desktopLocalPort>`):
+
+- `POST /api/openchamber/sessions` then `POST /api/session/<sessionId>/prompt?directory=…` — start cards with attachments and send file parts.
+- `POST /api/openchamber/sessions/:sessionId/metadata` — mark Done in OpenChamber's In work list.
+- `POST /api/openchamber/directory` — add a project folder `{ path }`.
+- `GET /api/session?limit=200[&cursor=…]` and `GET /api/project` — read sessions/projects for sidebar sync.
+- `GET /api/model` and `GET /api/model/default` — model catalog and variants for Thinking.
+- `ws://127.0.0.1:<desktopLocalPort>/api/dictation/ws` — transcribe recorded audio with OpenChamber's configured dictation provider/model.
+
+## Decisions and limits
+
+- No background timers/polling loops, schedules, database, or runtime dependencies beyond bundled SDK helpers. Short-lived timers exist only for dictation clock/timeouts/2-minute cap.
+- Auto-imported sessions skip chat/child/archived/untracked/pinned rules as documented above; `sessionWorkEnabled` off disables In work imports.
+- `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
+- Session events are at-most-once and not replayed after downtime. Reconciliation restores busy/idle/waiting state, but a failure during downtime can appear as Finished.
+- A failed start can leave an unsent session if OpenChamber created it but failed before returning its ID. Retry start warns before retrying; the extension never retries automatically.
+- Out of scope for v1: manual card ordering within a column (drag only moves between sections), card-face action buttons, search/filter, automatic retry, retry-turn button, per-project defaults, archive/bulk clear, custom notifications, phone-specific layout (`panel.mobile` not set).
+
+## Testing notes
+
+- `scripts/smoke.ts` covers every route, failure path, mark transition, sidebar sync, dictation, attachment upload/lock/start/cleanup, add project, restart persistence, and corruption guard (sections 1–14).
+- When present locally, `.scratch/ui-harness` boots the built `service/main.js` and serves the built `panel/` against a mock OpenChamber host. It supports forced start success/failure/hold, session status control, session events, dictation WebSocket mock, model picker mock, project directory mock, and screenshot generation.
+- Those browser tests assert Composer layout, dark menus, model-aware Thinking and resets, auto-save flush/create/blank rules, attachment and dictation flows, add-project flow, and layout/overflow checks.
+- CI (`check.yml`) runs typecheck, unit tests, `openchamber-guest-check`, and service smoke test.
