@@ -29,7 +29,8 @@
         "entry": "panel/index.html"
       },
       "capabilities": [
-        "sessions"
+        "sessions",
+        "microphone"
       ],
       "service": {
         "entry": "service/main.js",

@@ -812,7 +812,7 @@ describe('Manifest', () => {
       icon: 'icon.svg',
       entry: 'panel/index.html',
     });
-    expect(manifest.contributes.capabilities).toEqual(['sessions']);
+    expect(manifest.contributes.capabilities).toEqual(['sessions', 'microphone']);
     expect(manifest.contributes.service).toEqual({ entry: 'service/main.js', runtime: 'host', keepRunning: true });
     expect(manifest.contributes.sessionControl).toEqual({});
     expect(manifest.contributes.sessionEvents).toEqual({

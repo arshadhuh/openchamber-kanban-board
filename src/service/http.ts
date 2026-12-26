@@ -5,9 +5,14 @@ import { SESSION_EVENTS_PATH, readSessionEventRequest, type GuestSessionEventRes
 
 import { KanbanError } from '../shared/domain.ts';
 import { KanbanService } from './app.ts';
+import { createOpenChamberDictationTranscriber } from './dictation.ts';
 import { StateWriteError } from './store.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
+const MAX_DICTATION_BYTES = 8 * 1024 * 1024;
+const MAX_DICTATION_JSON_BYTES = 12 * 1024 * 1024;
+
+const transcribeDictationAudio = createOpenChamberDictationTranscriber();
 
 class BodyTooLargeError extends Error {
   constructor() {
@@ -42,17 +47,15 @@ function isAuthorized(req: http.IncomingMessage, token: string): boolean {
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
-function readBody(req: http.IncomingMessage): Promise<string> {
+function readRawBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    let tooLarge = false;
     let done = false;
     req.on('data', (chunk: Buffer) => {
-      if (done || tooLarge) return;
+      if (done) return;
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        tooLarge = true;
+      if (size > maxBytes) {
         chunks.length = 0;
         done = true;
         reject(new BodyTooLargeError());
@@ -63,7 +66,7 @@ function readBody(req: http.IncomingMessage): Promise<string> {
     req.on('end', () => {
       if (done) return;
       done = true;
-      resolve(Buffer.concat(chunks).toString('utf8'));
+      resolve(Buffer.concat(chunks));
     });
     req.on('error', (error) => {
       if (done) return;
@@ -71,6 +74,10 @@ function readBody(req: http.IncomingMessage): Promise<string> {
       reject(error);
     });
   });
+}
+
+async function readBody(req: http.IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
+  return (await readRawBody(req, maxBytes)).toString('utf8');
 }
 
 async function readJson(req: http.IncomingMessage): Promise<JsonBody | undefined> {
@@ -140,6 +147,39 @@ async function handleRequest(
     await readBody(req);
     const report = await service.reconcile();
     sendJson(res, 200, report);
+    return;
+  }
+
+  if (path === '/dictation/transcribe') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+    let audio: Uint8Array;
+    if (contentType.startsWith('application/json')) {
+      const text = await readBody(req, MAX_DICTATION_JSON_BYTES);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new KanbanError('VALIDATION', 'Request body must be valid JSON.', 400);
+      }
+      const record = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+      const encoded = typeof record.audioBase64 === 'string' ? record.audioBase64.trim() : '';
+      if (!encoded) throw new KanbanError('VALIDATION', 'audioBase64 is required.', 400);
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 !== 0) {
+        throw new KanbanError('VALIDATION', 'audioBase64 is not valid base64.', 400);
+      }
+      const decoded = Buffer.from(encoded, 'base64');
+      if (decoded.byteLength > MAX_DICTATION_BYTES) throw new BodyTooLargeError();
+      audio = decoded;
+    } else {
+      const raw = await readRawBody(req, MAX_DICTATION_BYTES);
+      if (raw.byteLength === 0) throw new KanbanError('VALIDATION', 'Dictation audio is empty.', 400);
+      audio = raw;
+    }
+    const result = await transcribeDictationAudio(audio);
+    sendJson(res, 200, { ok: true, text: result.text });
     return;
   }
 

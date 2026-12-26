@@ -2,6 +2,7 @@ import {
   HostRequestError,
   connectHost,
   type GuestLoadState,
+  type GuestMicrophone,
   type GuestProject,
   type GuestProjectsSnapshot,
   type GuestSessionsSnapshot,
@@ -208,18 +209,7 @@ function friendlyHostError(error: unknown, context: 'service' | 'pickModel' | 'o
   return errorText(error);
 }
 
-async function api<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
-  let response;
-  try {
-    response = await host.serviceRequest({
-      method,
-      path,
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-    });
-  } catch (error) {
-    throw new ApiError(friendlyHostError(error, 'service'), 0, error instanceof HostRequestError ? error.code : 'HOST_ERROR');
-  }
-
+function parseServiceResponse<T>(response: { status: number; body: string }): T {
   let data: unknown = null;
   try {
     data = response.body ? JSON.parse(response.body) : null;
@@ -237,6 +227,46 @@ async function api<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string,
     : `The Kanban service answered HTTP ${response.status}.`;
   const code = typeof record.code === 'string' ? record.code : `HTTP_${response.status}`;
   throw new ApiError(message, response.status, code);
+}
+
+async function api<T>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown): Promise<T> {
+  let response;
+  try {
+    response = await host.serviceRequest({
+      method,
+      path,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  } catch (error) {
+    throw new ApiError(friendlyHostError(error, 'service'), 0, error instanceof HostRequestError ? error.code : 'HOST_ERROR');
+  }
+  return parseServiceResponse<T>(response as { status: number; body: string });
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const step = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + step));
+  }
+  return btoa(binary);
+}
+
+async function transcribeDictationAudio(audio: Uint8Array<ArrayBuffer>): Promise<{ text: string }> {
+  if (hostReady?.features?.serviceBytes !== true) {
+    return api<{ text: string }>('POST', '/dictation/transcribe', { audioBase64: bytesToBase64(audio) });
+  }
+  let response;
+  try {
+    response = await host.serviceRequest({
+      method: 'POST',
+      path: '/dictation/transcribe',
+      bytes: audio,
+    });
+  } catch (error) {
+    throw new ApiError(friendlyHostError(error, 'service'), 0, error instanceof HostRequestError ? error.code : 'HOST_ERROR');
+  }
+  return parseServiceResponse<{ text: string }>(response as { status: number; body: string });
 }
 
 // ---------------------------------------------------------------------------
@@ -1466,6 +1496,8 @@ type EditorView = {
   deleteBtn: HTMLButtonElement | null;
   openSessionBtn: HTMLButtonElement | null;
   retryBtn: HTMLButtonElement | null;
+  dictationBtn: HTMLButtonElement | null;
+  dictationStatus: HTMLSpanElement | null;
 };
 
 let editor: EditorState | null = null;
@@ -1476,6 +1508,30 @@ let editorSavePromise: Promise<boolean> | null = null;
 let editorSaveRequested = false;
 
 const EDITOR_SAVE_DELAY_MS = 600;
+
+type DictationPhase = 'starting' | 'recording' | 'transcribing';
+
+type DictationState = {
+  owner: EditorState;
+  phase: DictationPhase;
+  mic: GuestMicrophone | null;
+  context: AudioContext | null;
+  source: MediaStreamAudioSourceNode | null;
+  processor: ScriptProcessorNode | null;
+  sink: GainNode | null;
+  inputRate: number;
+  chunks: Float32Array[];
+  sampleCount: number;
+  startedAt: number;
+  timer: number | null;
+  stopEndedListener: (() => void) | null;
+};
+
+let dictation: DictationState | null = null;
+let dictationNotice: { tone: 'info' | 'error'; text: string } | null = null;
+
+const MAX_DICTATION_MS = 120_000;
+const MIN_DICTATION_MS = 250;
 
 function normalizeAgent(value: string): string | null {
   const trimmed = value.trim();
@@ -1725,6 +1781,25 @@ function openEditorOverlay(): void {
     ),
   );
 
+  // Dictation sits below the prompt when the prompt can receive text.
+  let dictationBtn: HTMLButtonElement | null = null;
+  let dictationStatus: HTMLSpanElement | null = null;
+  let dictationRow: HTMLDivElement | null = null;
+  if (!hidePrompt && promptEditable) {
+    dictationBtn = h(
+      'button',
+      {
+        class: 'btn btn-sm btn-secondary dictation-btn',
+        type: 'button',
+        onClick: () => handleDictationButtonClick(),
+      },
+      icon('mic', 13),
+      h('span', { text: 'Dictate' }),
+    );
+    dictationStatus = h('span', { class: 'dictation-status', role: 'status', 'aria-live': 'polite' });
+    dictationRow = h('div', { class: 'dictation-row' }, dictationBtn, dictationStatus);
+  }
+
   // Project
   const projectSelect = h('select', {
     class: 'select-input',
@@ -1757,7 +1832,11 @@ function openEditorOverlay(): void {
   let variantSelect: HTMLSelectElement | null = null;
   let agentSelect: HTMLSelectElement | null = null;
 
-  const controls: HTMLElement[] = hidePrompt ? [projectField] : [promptField, projectField];
+  const controls: HTMLElement[] = hidePrompt
+    ? [projectField]
+    : dictationRow
+      ? [promptField, dictationRow, projectField]
+      : [promptField, projectField];
 
   if (modelAgentEditable) {
     modelValue = h('span', { class: 'model-value' });
@@ -2003,6 +2082,10 @@ function openEditorOverlay(): void {
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      if (dictation) {
+        cancelDictation();
+        return;
+      }
       void requestCloseEditor(true);
       return;
     }
@@ -2031,6 +2114,8 @@ function openEditorOverlay(): void {
     deleteBtn,
     openSessionBtn,
     retryBtn,
+    dictationBtn,
+    dictationStatus,
   };
 
   syncEditorDom();
@@ -2039,6 +2124,7 @@ function openEditorOverlay(): void {
 }
 
 function closeEditorOverlay(restoreFocus = true): void {
+  cancelDictation();
   if (editor && editor.saveTimer !== null) {
     window.clearTimeout(editor.saveTimer);
     editor.saveTimer = null;
@@ -2164,6 +2250,7 @@ function syncEditorDom(): void {
   for (const actionBtn of [view.openSessionBtn, view.retryBtn, view.deleteBtn]) {
     if (actionBtn) actionBtn.disabled = e.saving || e.pickingModel || locked;
   }
+  syncDictationDom();
   refreshEditorErrors();
 }
 
@@ -2240,6 +2327,7 @@ async function reloadEditorLatest(): Promise<void> {
     return;
   }
   const project = { ...card.project };
+  cancelDictation();
   editor = {
     mode: 'edit',
     cardId: card.id,
@@ -2427,6 +2515,7 @@ async function performEditorSave(e: EditorState): Promise<boolean> {
 async function requestCloseEditor(restoreFocus = true): Promise<void> {
   const e = editor;
   if (!e || e.closing || e.pickingModel) return;
+  if (dictation) cancelDictation();
   e.closing = true;
   syncEditorDom();
   const ok = await requestEditorSaveNow();
@@ -2437,6 +2526,405 @@ async function requestCloseEditor(restoreFocus = true): Promise<void> {
     return;
   }
   closeEditorOverlay(restoreFocus);
+}
+
+// ---------------------------------------------------------------------------
+// Prompt dictation
+// ---------------------------------------------------------------------------
+
+function friendlyMicrophoneError(error: unknown): string {
+  if (error instanceof HostRequestError) {
+    switch (error.code) {
+      case 'UNSUPPORTED':
+        return 'This OpenChamber cannot share the microphone with extensions.';
+      case 'DENIED':
+        return 'Microphone access was denied. Allow OpenChamber to use the microphone and try again.';
+      case 'NOT_FOUND':
+        return 'No microphone was found. Connect one and try again.';
+      case 'NOT_GRANTED':
+        return 'Microphone access is not approved for Kanban Board. Approve Microphone in Settings → Extensions, then reload the extension.';
+      case 'HOST_REJECTED':
+        return "OpenChamber couldn't open the microphone right now. Try again.";
+      case 'DISABLED':
+        return 'Kanban Board is paused in Settings → Extensions.';
+      case 'HOST_UNAVAILABLE':
+        return 'OpenChamber is not available right now.';
+      default:
+        return error.message || 'OpenChamber could not open the microphone.';
+    }
+  }
+  return errorText(error);
+}
+
+function dictationElapsedLabel(startedAt: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
+function syncDictationDom(): void {
+  if (!editorView) return;
+  const view = editorView;
+  const btn = view.dictationBtn;
+  const statusEl = view.dictationStatus;
+  if (!btn || !statusEl) return;
+
+  const e = editor;
+  const active = dictation && e && dictation.owner === e ? dictation : null;
+  const hostCanMic = hostReady?.features?.microphone === true;
+
+  clear(btn);
+  btn.classList.toggle('is-recording', active?.phase === 'recording');
+  let statusText = '';
+  let statusError = false;
+  let statusListening = false;
+
+  if (!active) {
+    btn.disabled = !e || e.closing || e.pickingModel || !hostCanMic;
+    btn.title = hostCanMic
+      ? 'Start dictation — speak, then press again to add the transcript to the prompt'
+      : 'This OpenChamber cannot share the microphone with extensions.';
+    btn.setAttribute('aria-label', 'Start dictation');
+    btn.setAttribute('aria-pressed', 'false');
+    btn.append(icon('mic', 13), h('span', { text: 'Dictate' }));
+    if (dictationNotice) {
+      statusText = dictationNotice.text;
+      statusError = dictationNotice.tone === 'error';
+    }
+  } else if (active.phase === 'starting') {
+    btn.disabled = true;
+    btn.title = 'Waiting for the microphone…';
+    btn.setAttribute('aria-label', 'Starting dictation');
+    btn.setAttribute('aria-pressed', 'false');
+    btn.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }), h('span', { text: 'Starting…' }));
+    statusText = 'Waiting for microphone…';
+  } else if (active.phase === 'recording') {
+    btn.disabled = !e || e.closing;
+    btn.title = 'Stop and transcribe into the prompt';
+    btn.setAttribute('aria-label', 'Stop dictation and transcribe');
+    btn.setAttribute('aria-pressed', 'true');
+    btn.append(icon('stop', 12), h('span', { text: 'Stop dictation' }));
+    statusText = `Listening… ${dictationElapsedLabel(active.startedAt)}`;
+    statusListening = true;
+  } else {
+    btn.disabled = true;
+    btn.title = 'Transcribing…';
+    btn.setAttribute('aria-label', 'Transcribing dictation');
+    btn.setAttribute('aria-pressed', 'false');
+    btn.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }), h('span', { text: 'Transcribing…' }));
+    statusText = 'Transcribing with OpenChamber…';
+  }
+
+  statusEl.className = `dictation-status${statusError ? ' is-error' : ''}`;
+  clear(statusEl);
+  if (statusText) {
+    if (statusListening) statusEl.append(h('span', { class: 'dictation-dot', 'aria-hidden': 'true' }));
+    statusEl.append(h('span', { text: statusText }));
+  }
+  statusEl.hidden = !statusText;
+}
+
+function releaseDictationCapture(session: DictationState): void {
+  if (session.timer !== null) {
+    window.clearInterval(session.timer);
+    session.timer = null;
+  }
+  if (session.stopEndedListener) {
+    try {
+      session.stopEndedListener();
+    } catch {
+      // ignore
+    }
+    session.stopEndedListener = null;
+  }
+  if (session.processor) {
+    session.processor.onaudioprocess = null;
+    try {
+      session.processor.disconnect();
+    } catch {
+      // ignore
+    }
+    session.processor = null;
+  }
+  if (session.source) {
+    try {
+      session.source.disconnect();
+    } catch {
+      // ignore
+    }
+    session.source = null;
+  }
+  if (session.sink) {
+    try {
+      session.sink.disconnect();
+    } catch {
+      // ignore
+    }
+    session.sink = null;
+  }
+  if (session.context) {
+    const context = session.context;
+    session.context = null;
+    void context.close().catch(() => undefined);
+  }
+  if (session.mic) {
+    const mic = session.mic;
+    session.mic = null;
+    try {
+      mic.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function cancelDictation(): void {
+  const session = dictation;
+  dictation = null;
+  dictationNotice = null;
+  if (session) releaseDictationCapture(session);
+  syncDictationDom();
+}
+
+function handleDictationButtonClick(): void {
+  const owner = editor;
+  if (!owner || owner.closing || owner.pickingModel) return;
+  if (dictation) {
+    if (dictation.owner === owner && dictation.phase === 'recording') {
+      void stopDictationAndTranscribe();
+    }
+    return;
+  }
+  void startDictation(owner);
+}
+
+async function startDictation(owner: EditorState): Promise<void> {
+  if (dictation || editor !== owner || owner.column !== 'draft' || owner.closing) return;
+  dictationNotice = null;
+  if (hostReady?.features?.microphone !== true) {
+    dictationNotice = { tone: 'error', text: 'This OpenChamber cannot share the microphone with extensions.' };
+    syncDictationDom();
+    return;
+  }
+
+  let context: AudioContext;
+  try {
+    context = new AudioContext();
+  } catch {
+    dictationNotice = { tone: 'error', text: "This frame can't capture audio right now." };
+    syncDictationDom();
+    return;
+  }
+
+  const session: DictationState = {
+    owner,
+    phase: 'starting',
+    mic: null,
+    context,
+    source: null,
+    processor: null,
+    sink: null,
+    inputRate: context.sampleRate || 48000,
+    chunks: [],
+    sampleCount: 0,
+    startedAt: 0,
+    timer: null,
+    stopEndedListener: null,
+  };
+  dictation = session;
+  // Create/resume the capture context inside the click so autoplay allows it.
+  void context.resume().catch(() => undefined);
+  syncDictationDom();
+
+  let mic: GuestMicrophone;
+  try {
+    mic = await host.openMicrophone();
+  } catch (error) {
+    if (dictation === session) {
+      releaseDictationCapture(session);
+      dictation = null;
+      dictationNotice = { tone: 'error', text: friendlyMicrophoneError(error) };
+      syncDictationDom();
+    }
+    return;
+  }
+
+  if (dictation !== session || editor !== owner || owner.closing) {
+    try {
+      mic.close();
+    } catch {
+      // ignore
+    }
+    releaseDictationCapture(session);
+    return;
+  }
+
+  session.mic = mic;
+  session.stopEndedListener = mic.onEnded((reason) => {
+    if (dictation !== session) return;
+    releaseDictationCapture(session);
+    dictation = null;
+    dictationNotice = {
+      tone: 'error',
+      text: reason === 'revoked' ? 'Microphone access was withdrawn.' : 'The microphone disconnected.',
+    };
+    syncDictationDom();
+  });
+
+  try {
+    const audioContext = session.context;
+    if (!audioContext) throw new Error('Audio capture is not available.');
+    session.inputRate = audioContext.sampleRate || 48000;
+    const source = audioContext.createMediaStreamSource(mic.stream);
+    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    processor.onaudioprocess = (event) => {
+      if (dictation !== session || session.phase !== 'recording') return;
+      const input = event.inputBuffer.getChannelData(0);
+      if (input.length === 0) return;
+      session.chunks.push(new Float32Array(input));
+      session.sampleCount += input.length;
+    };
+    const sink = audioContext.createGain();
+    sink.gain.value = 0;
+    source.connect(processor);
+    processor.connect(sink);
+    sink.connect(audioContext.destination);
+    session.source = source;
+    session.processor = processor;
+    session.sink = sink;
+    session.phase = 'recording';
+    session.startedAt = Date.now();
+    session.timer = window.setInterval(() => {
+      if (dictation !== session || session.phase !== 'recording') return;
+      if (Date.now() - session.startedAt >= MAX_DICTATION_MS) {
+        void stopDictationAndTranscribe();
+        return;
+      }
+      syncDictationDom();
+    }, 250);
+    syncDictationDom();
+  } catch (error) {
+    releaseDictationCapture(session);
+    dictation = null;
+    dictationNotice = { tone: 'error', text: `Could not start audio capture: ${errorText(error)}` };
+    syncDictationDom();
+  }
+}
+
+function pcm16FromFloatChunks(chunks: Float32Array[], inputRate: number, targetRate = 16000): Uint8Array<ArrayBuffer> {
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const safeRate = inputRate > 0 ? inputRate : 48000;
+  const step = safeRate / targetRate;
+  const outCount = Math.max(1, Math.floor(total / step));
+  const pcm = new Uint8Array(new ArrayBuffer(outCount * 2));
+  const view = new DataView(pcm.buffer);
+  for (let index = 0; index < outCount; index += 1) {
+    const position = index * step;
+    const i0 = Math.min(total - 1, Math.floor(position));
+    const i1 = Math.min(total - 1, i0 + 1);
+    const fraction = position - i0;
+    const s0 = merged[i0] ?? 0;
+    const s1 = merged[i1] ?? s0;
+    const sample = s0 + (s1 - s0) * fraction;
+    const clamped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
+    view.setInt16(index * 2, Math.round(clamped * 32767), true);
+  }
+  return pcm;
+}
+
+function insertTranscriptIntoPrompt(owner: EditorState, rawText: string): { ok: boolean; message?: string } {
+  const view = editorView;
+  if (editor !== owner || owner.column !== 'draft' || !view || owner.closing) {
+    return { ok: false, message: 'The prompt is no longer editable.' };
+  }
+  const text = rawText.trim();
+  if (!text) return { ok: false, message: 'No speech detected.' };
+  const input = view.promptInput;
+  const current = owner.prompt;
+  let start = input.selectionStart;
+  let end = input.selectionEnd;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > current.length) {
+    start = current.length;
+    end = current.length;
+  }
+  const before = current.slice(0, start);
+  const after = current.slice(end);
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const trail = after.length > 0 && !/^\s/.test(after) ? ' ' : '';
+  const available = PROMPT_MAX - before.length - after.length;
+  if (available <= 0) return { ok: false, message: 'The prompt is full — the transcript was not added.' };
+  let inserted = `${lead}${text}${trail}`;
+  if (inserted.length > available) inserted = inserted.slice(0, available).trimEnd();
+  if (!inserted.trim()) return { ok: false, message: 'The prompt is full — the transcript was not added.' };
+  const next = before + inserted + after;
+  owner.prompt = next;
+  input.value = next;
+  const caret = before.length + inserted.length;
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  clearEditorFieldError('prompt');
+  scheduleEditorSave(0);
+  return { ok: true };
+}
+
+async function stopDictationAndTranscribe(): Promise<void> {
+  const session = dictation;
+  if (!session || session.phase !== 'recording') return;
+  const owner = session.owner;
+  session.phase = 'transcribing';
+  releaseDictationCapture(session);
+  syncDictationDom();
+
+  const durationMs = session.inputRate > 0 ? (session.sampleCount / session.inputRate) * 1000 : 0;
+  const chunks = session.chunks;
+  session.chunks = [];
+  if (session.sampleCount === 0 || durationMs < MIN_DICTATION_MS) {
+    if (dictation === session) {
+      dictation = null;
+      dictationNotice = { tone: 'error', text: 'Recording was too short — press Dictate and speak a little longer.' };
+      syncDictationDom();
+    }
+    return;
+  }
+
+  let pcm: Uint8Array<ArrayBuffer>;
+  try {
+    pcm = pcm16FromFloatChunks(chunks, session.inputRate, 16000);
+  } catch (error) {
+    if (dictation === session) {
+      dictation = null;
+      dictationNotice = { tone: 'error', text: `Could not prepare the recording: ${errorText(error)}` };
+      syncDictationDom();
+    }
+    return;
+  }
+
+  try {
+    const result = await transcribeDictationAudio(pcm);
+    if (dictation !== session || editor !== owner) return;
+    dictation = null;
+    const text = typeof result.text === 'string' ? result.text.trim() : '';
+    if (!text) {
+      dictationNotice = { tone: 'info', text: 'No speech detected. Try again closer to the microphone.' };
+      syncDictationDom();
+      return;
+    }
+    const inserted = insertTranscriptIntoPrompt(owner, text);
+    dictationNotice = inserted.ok ? null : { tone: 'error', text: inserted.message ?? 'The transcript could not be added.' };
+    syncDictationDom();
+  } catch (error) {
+    if (dictation !== session || editor !== owner) return;
+    dictation = null;
+    dictationNotice = { tone: 'error', text: errorText(error) };
+    syncDictationDom();
+  }
 }
 
 // ---------------------------------------------------------------------------

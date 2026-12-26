@@ -3,12 +3,13 @@
 // sessions.start, sessions.status, marks.set and panels.emit.
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import { join, resolve } from 'node:path';
+import type { Duplex } from 'node:stream';
 
 import { CHATS_SCOPE_ID } from '../src/shared/domain.ts';
 
@@ -53,6 +54,69 @@ async function readRequest(req: http.IncomingMessage): Promise<string> {
     req.on('end', () => resolveRead(Buffer.concat(chunks).toString('utf8')));
     req.on('error', rejectRead);
   });
+}
+
+function wsAcceptKey(key: string): string {
+  return createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+}
+
+function wsFrame(text: string, opcode = 0x1): Buffer {
+  const payload = Buffer.from(text, 'utf8');
+  let header: Buffer;
+  if (payload.length < 126) {
+    header = Buffer.from([0x80 | opcode, payload.length]);
+  } else if (payload.length <= 0xffff) {
+    header = Buffer.alloc(4);
+    header[0] = 0x80 | opcode;
+    header[1] = 126;
+    header.writeUInt16BE(payload.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x80 | opcode;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(payload.length), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function parseWsFrames(buffer: Buffer): { frames: Array<{ opcode: number; payload: Buffer }>; rest: Buffer } {
+  const frames: Array<{ opcode: number; payload: Buffer }> = [];
+  let offset = 0;
+  while (buffer.length - offset >= 2) {
+    const first = buffer[offset]!;
+    const second = buffer[offset + 1]!;
+    const opcode = first & 0x0f;
+    const masked = (second & 0x80) !== 0;
+    let length = second & 0x7f;
+    let cursor = offset + 2;
+    if (length === 126) {
+      if (buffer.length - cursor < 2) break;
+      length = buffer.readUInt16BE(cursor);
+      cursor += 2;
+    } else if (length === 127) {
+      if (buffer.length - cursor < 8) break;
+      const big = buffer.readBigUInt64BE(cursor);
+      if (big > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('Mock WebSocket frame too large.');
+      length = Number(big);
+      cursor += 8;
+    }
+    let mask: Buffer | null = null;
+    if (masked) {
+      if (buffer.length - cursor < 4) break;
+      mask = buffer.subarray(cursor, cursor + 4);
+      cursor += 4;
+    }
+    if (buffer.length - cursor < length) break;
+    const payload = Buffer.from(buffer.subarray(cursor, cursor + length));
+    if (mask) {
+      for (let index = 0; index < payload.length; index += 1) {
+        payload[index] = payload[index]! ^ mask[index % 4]!;
+      }
+    }
+    frames.push({ opcode, payload });
+    offset = cursor + length;
+  }
+  return { frames, rest: buffer.subarray(offset) };
 }
 
 type WireMark = { icon: string; tone: string; text: string } | null;
@@ -176,7 +240,17 @@ function createMockOpenChamberApi() {
     metadataCalls: [] as Array<{ sessionId: string; body: any }>,
     sessions: [] as any[],
     projects: [] as any[],
+    dictationStreams: [] as Array<{
+      dictationId: string;
+      format: string;
+      options: any;
+      chunks: string[];
+      finalSeq: number | null;
+    }>,
+    dictationError: null as Record<string, unknown> | null,
+    dictationText: 'Add a dictated sentence',
   };
+  const upgradeSockets = new Set<Duplex>();
   const server = http.createServer((req, res) => {
     void (async () => {
       const reply = (status: number, body: unknown): void => {
@@ -216,6 +290,91 @@ function createMockOpenChamberApi() {
       }
     });
   });
+
+  server.on('upgrade', (req, socket) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname !== '/api/dictation/ws') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const key = req.headers['sec-websocket-key'];
+    if (typeof key !== 'string') {
+      socket.destroy();
+      return;
+    }
+    upgradeSockets.add(socket);
+    socket.on('close', () => upgradeSockets.delete(socket));
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${wsAcceptKey(key)}`,
+      '',
+      '',
+    ].join('\r\n'));
+    const send = (payload: unknown): void => {
+      if (!socket.destroyed) socket.write(wsFrame(JSON.stringify(payload)));
+    };
+    send({ type: 'ready', opencodeVoice: true });
+    let pending: Buffer = Buffer.alloc(0);
+    socket.on('data', (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      let parsed: ReturnType<typeof parseWsFrames>;
+      try {
+        parsed = parseWsFrames(pending);
+      } catch {
+        socket.destroy();
+        return;
+      }
+      pending = parsed.rest;
+      for (const frame of parsed.frames) {
+        if (frame.opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (frame.opcode === 0x9) {
+          socket.write(wsFrame(frame.payload.toString('utf8'), 0xa));
+          continue;
+        }
+        if (frame.opcode !== 0x1) continue;
+        let message: any;
+        try {
+          message = JSON.parse(frame.payload.toString('utf8'));
+        } catch {
+          continue;
+        }
+        if (!message || typeof message !== 'object') continue;
+        if (message.type === 'start') {
+          state.dictationStreams.push({
+            dictationId: message.dictationId,
+            format: message.format,
+            options: message.options,
+            chunks: [],
+            finalSeq: null,
+          });
+          if (state.dictationError) {
+            send({ type: 'error', dictationId: message.dictationId, ...state.dictationError });
+          } else {
+            send({ type: 'ack', dictationId: message.dictationId, ackSeq: -1 });
+          }
+          continue;
+        }
+        const stream = state.dictationStreams.find((entry) => entry.dictationId === message.dictationId);
+        if (!stream) continue;
+        if (message.type === 'chunk') {
+          stream.chunks[Number(message.seq)] = String(message.audio ?? '');
+          send({ type: 'ack', dictationId: message.dictationId, ackSeq: Number(message.seq) });
+        } else if (message.type === 'finish') {
+          stream.finalSeq = Number(message.finalSeq);
+          send({ type: 'finish_accepted', dictationId: message.dictationId, timeoutMs: 5000 });
+          send({ type: 'final', dictationId: message.dictationId, text: state.dictationText });
+        }
+      }
+    });
+    socket.on('error', () => socket.destroy());
+  });
+
   return {
     state,
     async listen(): Promise<number> {
@@ -225,6 +384,8 @@ function createMockOpenChamberApi() {
       return address.port;
     },
     async close(): Promise<void> {
+      for (const socket of upgradeSockets) socket.destroy();
+      upgradeSockets.clear();
       server.closeAllConnections?.();
       await new Promise<void>((res) => server.close(() => res()));
     },
@@ -384,6 +545,10 @@ async function main(): Promise<void> {
     join(openChamberDataDir, 'settings.json'),
     JSON.stringify({
       desktopLocalPort: openChamberPort,
+      dictationEnabled: true,
+      sttProvider: 'local',
+      sttLanguage: 'en',
+      sttLocalModel: 'parakeet-tdt-0.6b-v2-int8',
       projects: [{ id: 'path_sidebar', path: 'C:/mock/sidebar', label: 'Sidebar' }],
     }),
     'utf8',
@@ -1120,7 +1285,74 @@ async function main(): Promise<void> {
       (await freshCard(cardF.id))?.column === 'done');
     assert.equal(openChamberApi.state.metadataCalls.length, metadataCallsBeforeSync);
 
-    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, restart, and corruption guard is healthy.');
+    console.log('12. Dictation transcription through OpenChamber local WebSocket');
+    const dictationAudio = new Uint8Array(16_000);
+    for (let index = 0; index < dictationAudio.length; index += 1) {
+      dictationAudio[index] = (index * 29 + 7) % 256;
+    }
+    const dictationPost = (body: BodyInit, contentType = 'audio/pcm;rate=16000;bits=16', auth = `Bearer ${token}`) =>
+      fetch(`${service!.base}/dictation/transcribe`, {
+        method: 'POST',
+        headers: { Authorization: auth, 'Content-Type': contentType },
+        body,
+      });
+    let dictationResponse = await dictationPost(dictationAudio);
+    let dictationReply: any = await dictationResponse.json();
+    assert.equal(dictationResponse.status, 200, JSON.stringify(dictationReply));
+    assert.deepEqual(dictationReply, { ok: true, text: 'Add a dictated sentence' });
+    assert.equal(openChamberApi.state.dictationStreams.length, 1);
+    const dictationStream = openChamberApi.state.dictationStreams[0]!;
+    assert.equal(dictationStream.format, 'audio/pcm;rate=16000;bits=16');
+    assert.deepEqual(dictationStream.options, { provider: 'local', language: 'en', localModel: 'parakeet-tdt-0.6b-v2-int8' });
+    assert.equal(dictationStream.finalSeq, 2, '16000 bytes split into three 6400-byte chunks');
+    const streamedAudio = Buffer.concat(dictationStream.chunks.map((chunk) => Buffer.from(chunk, 'base64')));
+    assert.deepEqual(new Uint8Array(streamedAudio), dictationAudio);
+
+    // JSON base64 fallback for hosts without service bytes.
+    reply = await request(service, token, 'POST', '/dictation/transcribe', {
+      audioBase64: Buffer.from(dictationAudio).toString('base64'),
+    });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.text, 'Add a dictated sentence');
+    assert.equal(openChamberApi.state.dictationStreams.length, 2);
+
+    // Auth and request validation.
+    assert.equal((await dictationPost(dictationAudio, 'audio/pcm;rate=16000;bits=16', 'Bearer wrong')).status, 401);
+    assert.equal((await request(service, token, 'POST', '/dictation/transcribe', { audioBase64: '' })).status, 400);
+    assert.equal((await request(service, token, 'POST', '/dictation/transcribe', { audioBase64: '***' })).status, 400);
+    dictationResponse = await dictationPost(new Uint8Array([1, 2, 3]));
+    assert.equal(dictationResponse.status, 400);
+    dictationResponse = await dictationPost(new Uint8Array(0));
+    assert.equal(dictationResponse.status, 400);
+
+    // OpenChamber WS errors map to clear service errors.
+    openChamberApi.state.dictationError = {
+      error: 'Dictation model is downloading',
+      retryable: true,
+      reasonCode: 'model_download_in_progress',
+    };
+    dictationResponse = await dictationPost(dictationAudio);
+    dictationReply = await dictationResponse.json();
+    assert.equal(dictationResponse.status, 503, JSON.stringify(dictationReply));
+    assert.equal(dictationReply.code, 'DICTATION_MODEL_DOWNLOADING');
+    assert.match(dictationReply.error, /still downloading/i);
+    openChamberApi.state.dictationError = null;
+
+    // Dictation turned off in OpenChamber settings is refused before any socket call.
+    const settingsPath = join(openChamberDataDir, 'settings.json');
+    const originalSettings = await readFile(settingsPath, 'utf8');
+    const disabledSettings = JSON.parse(originalSettings);
+    disabledSettings.dictationEnabled = false;
+    await writeFile(settingsPath, JSON.stringify(disabledSettings), 'utf8');
+    const streamsBeforeDisabled = openChamberApi.state.dictationStreams.length;
+    dictationResponse = await dictationPost(dictationAudio);
+    dictationReply = await dictationResponse.json();
+    assert.equal(dictationResponse.status, 409, JSON.stringify(dictationReply));
+    assert.equal(dictationReply.code, 'DICTATION_DISABLED');
+    assert.equal(openChamberApi.state.dictationStreams.length, streamsBeforeDisabled);
+    await writeFile(settingsPath, originalSettings, 'utf8');
+
+    console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, restart, and corruption guard is healthy.');
   } catch (error) {
     for (const proc of opened) {
       try {

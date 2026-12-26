@@ -117,6 +117,8 @@ export const ICONS = {
   play: '<path d="M8 5.5v13l10-6.5-10-6.5Z"/>',
   retry: '<path d="M4 12a8 8 0 0 1 13.65-5.65L20 8.5M20 4v4.5h-4.5M20 12a8 8 0 0 1-13.65 5.65L4 15.5M4 20v-4.5h4.5"/>',
   question: '<circle cx="12" cy="12" r="8.5"/><path d="M9.6 9.3a2.5 2.5 0 1 1 3.6 2.2c-.7.4-1.2.9-1.2 1.7v.4m0 2.6v.2"/>',
+  mic: '<rect x="9" y="3.5" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5v3M8.5 20.5h7"/>',
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="currentColor" stroke="none"/>',
 } as const;
 
 export type IconName = keyof typeof ICONS;

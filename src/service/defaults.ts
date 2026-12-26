@@ -8,12 +8,84 @@ export type OpenChamberDefaults = {
   agent: string | null;
 };
 
+export type OpenChamberDictationProvider = 'local' | 'opencode' | 'openai-compatible';
+
+export type OpenChamberDictationSettings = {
+  enabled: boolean;
+  provider: OpenChamberDictationProvider;
+  language: string | null;
+  localModel: string | null;
+  vocabulary: string | null;
+  opencodeModel: string | null;
+  serverUrl: string | null;
+  serverModel: string | null;
+  endpointPath: string | null;
+  keyProvider: string | null;
+  prompt: string | null;
+  correctTranscript: boolean;
+};
+
 const EMPTY_DEFAULTS: OpenChamberDefaults = { model: null, variant: null, agent: null };
 
 function cleanDefault(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed ? trimmed : null;
+}
+
+function dictationProvider(value: unknown): OpenChamberDictationProvider {
+  if (value === 'opencode') return 'opencode';
+  if (value === 'openai-compatible' || value === 'server') return 'openai-compatible';
+  return 'local';
+}
+
+export function parseOpenChamberDictationSettings(text: string): OpenChamberDictationSettings {
+  const defaults: OpenChamberDictationSettings = {
+    enabled: true,
+    provider: 'local',
+    language: null,
+    localModel: null,
+    vocabulary: null,
+    opencodeModel: null,
+    serverUrl: null,
+    serverModel: null,
+    endpointPath: null,
+    keyProvider: null,
+    prompt: null,
+    correctTranscript: false,
+  };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return defaults;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
+  const record = parsed as Record<string, unknown>;
+  return {
+    enabled: record.dictationEnabled !== false,
+    provider: dictationProvider(record.sttProvider),
+    language: cleanDefault(record.sttLanguage),
+    localModel: cleanDefault(record.sttLocalModel),
+    vocabulary: cleanDefault(record.sttLocalVocabulary),
+    opencodeModel: cleanDefault(record.sttOpencodeModel),
+    serverUrl: cleanDefault(record.sttServerUrl),
+    serverModel: cleanDefault(record.sttModel),
+    endpointPath: cleanDefault(record.sttEndpointPath),
+    keyProvider: cleanDefault(record.sttKeyProvider),
+    prompt: cleanDefault(record.sttPrompt),
+    correctTranscript: record.sttCorrectTranscript === true,
+  };
+}
+
+export async function readOpenChamberDictationSettings(
+  settingsPath = openChamberSettingsPath(),
+): Promise<OpenChamberDictationSettings> {
+  try {
+    return parseOpenChamberDictationSettings(await readFile(settingsPath, 'utf8'));
+  } catch {
+    return parseOpenChamberDictationSettings('');
+  }
 }
 
 export function parseOpenChamberSettings(text: string): OpenChamberDefaults {
