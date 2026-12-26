@@ -275,6 +275,34 @@ function createMockOpenChamberApi() {
         reply(200, state.projects);
         return;
       }
+      if (req.method === 'GET' && url.pathname === '/api/model') {
+        reply(200, {
+          data: [
+            {
+              providerID: 'openrouter',
+              modelID: 'deepseek/deepseek-v4.1-flash-1214',
+              variants: [{ id: 'none' }, { id: 'low' }, { id: 'high' }, { id: 'max' }],
+            },
+            {
+              providerID: 'opencode-go',
+              id: 'deepseek-v4.1-flash',
+              variants: { high: {}, max: {} },
+            },
+            {
+              providerID: 'openrouter',
+              id: 'plain-model',
+              variants: [],
+            },
+          ],
+        });
+        return;
+      }
+      if (req.method === 'GET' && url.pathname === '/api/model/default') {
+        reply(200, {
+          data: { providerID: 'openrouter', id: 'deepseek/deepseek-v4.1-flash-1214' },
+        });
+        return;
+      }
       if (req.method === 'POST' && url.pathname === '/api/openchamber/sessions') {
         let body: any;
         try {
@@ -631,6 +659,15 @@ async function main(): Promise<void> {
     assert.equal(initial.status, 200);
     assert.deepEqual(initial.json.state, { schemaVersion: 1, lastUsedProject: null, cards: [] });
     assert.equal(initial.json.storageError, null);
+    assert.equal(initial.json.modelCatalog.defaultModel, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
+    assert.deepEqual(initial.json.modelCatalog.variants['openrouter/deepseek/deepseek-v4.1-flash-1214'], [
+      'none',
+      'low',
+      'high',
+      'max',
+    ]);
+    assert.deepEqual(initial.json.modelCatalog.variants['opencode-go/deepseek-v4.1-flash'], ['high', 'max']);
+    assert.deepEqual(initial.json.modelCatalog.variants['openrouter/plain-model'], []);
     assert.equal((await request(service, token, 'GET', '/cards')).status, 405);
     assert.equal((await request(service, token, 'GET', '/nope')).status, 404);
     assert.equal((await request(service, token, 'POST', '/cards', undefined, {}, '{bad json')).status, 400);

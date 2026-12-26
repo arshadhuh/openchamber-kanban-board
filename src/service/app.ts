@@ -41,6 +41,11 @@ import {
   type AttachmentStartFile,
 } from './attachments.ts';
 import { readOpenChamberDefaults, type OpenChamberDefaults } from './defaults.ts';
+import {
+  EMPTY_MODEL_CATALOG,
+  readOpenChamberModelCatalog,
+  type OpenChamberModelCatalog,
+} from './models.ts';
 import { readOpenChamberSyncedSessions } from './sessions.ts';
 import { StateStore, type Mutation } from './store.ts';
 import { createOpenChamberWorkMarker, type SessionWorkMarker } from './work.ts';
@@ -133,6 +138,7 @@ export type KanbanServiceOptions = {
   log?: (message: string) => void;
   readDefaults?: () => Promise<OpenChamberDefaults>;
   readAgents?: () => Promise<string[]>;
+  readModels?: () => Promise<OpenChamberModelCatalog>;
   markSessionWorkDone?: SessionWorkMarker;
   readSessions?: () => Promise<SyncedSession[]>;
   attachmentStore?: AttachmentStore;
@@ -147,11 +153,17 @@ export class KanbanService {
   private readonly log: (message: string) => void;
   private readonly readDefaults: () => Promise<OpenChamberDefaults>;
   private readonly readAgents: () => Promise<string[]>;
+  private readonly readModels: () => Promise<OpenChamberModelCatalog>;
   private readonly markSessionWorkDone: SessionWorkMarker;
   private readonly readSessions: () => Promise<SyncedSession[]>;
   private readonly attachmentStore: AttachmentStore;
   private readonly startAttachments: AttachmentSessionStarter;
 
+  private modelCatalogCache: { value: OpenChamberModelCatalog; fetchedAt: number } | null = null;
+  private modelCatalogInflight: Promise<OpenChamberModelCatalog> | null = null;
+  private modelCatalogFailureAt: number | null = null;
+  private readonly modelCatalogTtlMs = 60_000;
+  private readonly modelCatalogFailureCooldownMs = 20_000;
   private readonly markedSessions = new Set<string>();
   private readonly workMarkedSessions = new Set<string>();
   private lastSessionSyncError: string | null = null;
@@ -168,6 +180,7 @@ export class KanbanService {
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
+    this.readModels = options.readModels ?? readOpenChamberModelCatalog;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
     this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
     this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
@@ -203,6 +216,35 @@ export class KanbanService {
 
   getAgents(): Promise<string[]> {
     return this.readAgents();
+  }
+
+  getModels(): Promise<OpenChamberModelCatalog> {
+    const now = this.now();
+    const cached = this.modelCatalogCache;
+    if (cached && now - cached.fetchedAt < this.modelCatalogTtlMs) {
+      return Promise.resolve(cached.value);
+    }
+    if (
+      this.modelCatalogFailureAt !== null
+      && now - this.modelCatalogFailureAt < this.modelCatalogFailureCooldownMs
+    ) {
+      return Promise.resolve(cached?.value ?? EMPTY_MODEL_CATALOG);
+    }
+    if (this.modelCatalogInflight) return this.modelCatalogInflight;
+    this.modelCatalogInflight = (async () => {
+      try {
+        const value = await this.readModels();
+        this.modelCatalogFailureAt = null;
+        this.modelCatalogCache = { value, fetchedAt: this.now() };
+        return value;
+      } catch {
+        this.modelCatalogFailureAt = this.now();
+        return this.modelCatalogCache?.value ?? EMPTY_MODEL_CATALOG;
+      } finally {
+        this.modelCatalogInflight = null;
+      }
+    })();
+    return this.modelCatalogInflight;
   }
 
   private newAttemptId(): string {

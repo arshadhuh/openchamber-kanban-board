@@ -25,6 +25,7 @@ import {
   TITLE_MAX,
   cleanAttachmentFilename,
   cleanAttachmentMimeType,
+  isRecord,
   readyProblems,
   type Card as KanbanCard,
   type CardAttachment,
@@ -78,6 +79,11 @@ type OpenChamberDefaults = {
   agent: string | null;
 };
 
+type OpenChamberModelCatalog = {
+  defaultModel: string | null;
+  variants: Record<string, string[]>;
+};
+
 type BoardState = {
   status: 'loading' | 'ready' | 'error';
   state: KanbanState | null;
@@ -85,6 +91,7 @@ type BoardState = {
   error: string | null;
   defaults: OpenChamberDefaults;
   agents: string[];
+  modelCatalog: OpenChamberModelCatalog;
 };
 
 const board: BoardState = {
@@ -94,9 +101,62 @@ const board: BoardState = {
   error: null,
   defaults: { model: null, variant: null, agent: null },
   agents: [],
+  modelCatalog: { defaultModel: null, variants: {} },
 };
 
 const VARIANT_OPTIONS = ['none', 'low', 'high', 'max'] as const;
+
+function parseOpenChamberModelCatalogInput(raw: unknown): OpenChamberModelCatalog {
+  if (!isRecord(raw)) return { defaultModel: null, variants: {} };
+  const defaultModel = typeof raw.defaultModel === 'string' && raw.defaultModel.trim() ? raw.defaultModel.trim() : null;
+  const variants: Record<string, string[]> = {};
+  if (isRecord(raw.variants)) {
+    for (const [key, value] of Object.entries(raw.variants)) {
+      if (!key || !Array.isArray(value)) continue;
+      const ids = value
+        .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+        .map((entry) => entry.trim());
+      variants[key] = Array.from(new Set(ids));
+    }
+  }
+  return { defaultModel, variants };
+}
+
+function currentThinkingModelKey(model: ModelRef | null): string | null {
+  if (model) return `${model.providerID}/${model.modelID}`;
+  return board.defaults.model ?? board.modelCatalog.defaultModel;
+}
+
+type ThinkingModelState = {
+  known: boolean;
+  variants: string[];
+};
+
+function thinkingStateForModel(model: ModelRef | null): ThinkingModelState {
+  const key = currentThinkingModelKey(model);
+  if (key) {
+    const variants = board.modelCatalog.variants[key];
+    if (Array.isArray(variants)) return { known: true, variants };
+  }
+  return { known: false, variants: [...VARIANT_OPTIONS] };
+}
+
+function thinkingExplicitSupported(model: ModelRef | null, variant: string | null): boolean {
+  const explicit = normalizeVariant(variant);
+  if (!explicit) return false;
+  const state = thinkingStateForModel(model);
+  return !state.known || state.variants.includes(explicit);
+}
+
+function effectiveThinkingLabel(model: ModelRef | null, variant: string | null): string {
+  const explicit = normalizeVariant(variant);
+  const state = thinkingStateForModel(model);
+  if (explicit && (!state.known || state.variants.includes(explicit))) return explicit.toLowerCase();
+  if (!state.known) return variantLabel(null).toLowerCase();
+  const defaultVariant = normalizeVariant(board.defaults.variant);
+  if (defaultVariant && state.variants.includes(defaultVariant)) return defaultVariant.toLowerCase();
+  return 'default';
+}
 
 function defaultModelText(): string {
   return board.defaults.model ?? 'OpenChamber default';
@@ -180,10 +240,6 @@ function agentCellLabel(agent: string | null): string {
   const trimmed = agent?.trim() ?? '';
   if (trimmed) return agentDisplayName(trimmed);
   return board.defaults.agent ? agentDisplayName(board.defaults.agent) : 'default';
-}
-
-function variantCellLabel(variant: string | null): string {
-  return variantLabel(variant).toLowerCase();
 }
 
 let refreshError: string | null = null;
@@ -557,7 +613,14 @@ function afterStateChanged(): void {
 
 async function fetchStateOnce(): Promise<void> {
   try {
-    const data = await api<{ ok: true; state: KanbanState; storageError: string | null; defaults?: OpenChamberDefaults; agents?: string[] }>('GET', '/state');
+    const data = await api<{
+      ok: true;
+      state: KanbanState;
+      storageError: string | null;
+      defaults?: OpenChamberDefaults;
+      agents?: string[];
+      modelCatalog?: unknown;
+    }>('GET', '/state');
     board.state = data.state;
     board.storageError = data.storageError ?? null;
     board.defaults = {
@@ -568,9 +631,22 @@ async function fetchStateOnce(): Promise<void> {
     board.agents = Array.isArray(data.agents)
       ? data.agents.filter((name): name is string => typeof name === 'string' && name.trim().length > 0)
       : [];
+    board.modelCatalog = parseOpenChamberModelCatalogInput(data.modelCatalog);
     board.status = 'ready';
     board.error = null;
     refreshError = null;
+    if (
+      editor
+      && editorView
+      && !editor.closing
+      && !editor.saving
+      && !editor.conflict
+      && (editor.column === 'draft' || editor.column === 'ready')
+    ) {
+      const resetThinking = resetUnsupportedThinking(editor);
+      syncEditorDom();
+      if (resetThinking) scheduleEditorSave(0);
+    }
   } catch (error) {
     const message = errorText(error);
     if (!board.state) {
@@ -1584,6 +1660,17 @@ type EditorState = {
   saveTimer: number | null;
 };
 
+function resetUnsupportedThinking(e: EditorState): boolean {
+  if (e.column !== 'draft' && e.column !== 'ready') return false;
+  const explicit = normalizeVariant(e.variant);
+  if (!explicit) return false;
+  const state = thinkingStateForModel(e.model);
+  if (!state.known || state.variants.includes(explicit)) return false;
+  e.variant = null;
+  e.errors.variant = undefined;
+  return true;
+}
+
 type EditorView = {
   overlay: HTMLDivElement;
   dialog: HTMLDivElement;
@@ -2549,6 +2636,7 @@ function openEditorOverlay(): void {
           if (!editor || editor.pickingModel || editor.closing) return;
           editor.model = null;
           editor.errors.model = undefined;
+          resetUnsupportedThinking(editor);
           syncEditorDom();
           scheduleEditorSave(0);
           editorView?.modelTriggerBtn?.focus();
@@ -2823,6 +2911,10 @@ function openEditorOverlay(): void {
   };
 
   syncEditorDom();
+  if (resetUnsupportedThinking(e)) {
+    syncEditorDom();
+    scheduleEditorSave(0);
+  }
   titleInput.focus();
   if (e.mode === 'edit' && titleEditable) titleInput.select();
 }
@@ -2905,16 +2997,33 @@ function openThinkingMenu(): void {
   const trigger = editorView?.variantTriggerBtn;
   if (!e || !trigger || e.closing || trigger.disabled) return;
   const current = normalizeVariant(e.variant);
-  const variants: string[] = [...VARIANT_OPTIONS];
-  if (current && !variants.includes(current)) variants.push(current);
-  const items: MenuItem[] = [
-    { id: '', label: 'default', checked: current === null },
-    ...variants.map((variant) => ({
-      id: variant,
-      label: variant.toLowerCase(),
-      checked: current === variant,
-    })),
-  ];
+  const state = thinkingStateForModel(e.model);
+  let items: MenuItem[];
+  if (!state.known) {
+    const variants: string[] = [...VARIANT_OPTIONS];
+    if (current && !variants.includes(current)) variants.push(current);
+    items = [
+      { id: '', label: 'default', checked: current === null },
+      ...variants.map((variant) => ({
+        id: variant,
+        label: variant.toLowerCase(),
+        checked: current === variant,
+      })),
+    ];
+  } else {
+    const explicitSupported = current !== null && state.variants.includes(current);
+    items = [
+      { id: '', label: 'default', checked: !explicitSupported },
+      ...state.variants.map((variant) => ({
+        id: variant,
+        label: variant.toLowerCase(),
+        checked: explicitSupported && current === variant,
+      })),
+    ];
+    if (state.variants.length === 0) {
+      items.push({ id: '__no_thinking__', label: 'No thinking levels for this model', disabled: true });
+    }
+  }
   toggleAnchoredMenu(trigger, items, {
     ariaLabel: 'Thinking',
     onPick: (id) => {
@@ -3090,17 +3199,23 @@ function syncEditorDom(): void {
     }
     if (view.variantTriggerBtn) {
       const variant = normalizeVariant(e.variant);
-      const variantText = variantCellLabel(variant);
+      const thinkingState = thinkingStateForModel(e.model);
+      const explicitSupported = thinkingExplicitSupported(e.model, variant);
+      const variantText = effectiveThinkingLabel(e.model, variant);
       if (view.variantValue) {
         view.variantValue.textContent = variantText;
-        view.variantValue.title = variant ? variantText : `OpenChamber default: ${variantText}`;
+        view.variantValue.title = !thinkingState.known
+          ? `OpenChamber default: ${variantText}`
+          : thinkingState.variants.length === 0
+            ? 'This model has no thinking levels.'
+            : explicitSupported
+              ? `Thinking: ${variantText}`
+              : `OpenChamber default: ${variantText}`;
       }
-      if (view.variantBadge) view.variantBadge.hidden = variant !== null;
+      if (view.variantBadge) view.variantBadge.hidden = explicitSupported;
       view.variantTriggerBtn.disabled = locked;
-      view.variantTriggerBtn.setAttribute(
-        'aria-label',
-        `Choose thinking level. Current: ${variantText}${variant === null ? ' (OpenChamber default)' : ''}`,
-      );
+      const defaultSuffix = !explicitSupported && variantText !== 'default' ? ' (OpenChamber default)' : '';
+      view.variantTriggerBtn.setAttribute('aria-label', `Choose thinking level. Current: ${variantText}${defaultSuffix}`);
       view.variantTriggerBtn.closest('.config-cell')?.classList.toggle('is-disabled', locked);
     }
     if (view.agentTriggerBtn) {
@@ -3159,6 +3274,7 @@ async function chooseModelForEditor(): Promise<void> {
     if (picked) {
       e.model = { providerID: picked.providerID, modelID: picked.modelID };
       e.errors.model = undefined;
+      resetUnsupportedThinking(e);
       pickedModel = true;
     }
   } catch (error) {
@@ -3195,6 +3311,7 @@ function syncEditorFieldsFromState(): void {
   const view = editorView;
   view.titleInput.value = editor.title;
   view.promptInput.value = editor.prompt;
+  if (resetUnsupportedThinking(editor)) scheduleEditorSave(0);
   syncEditorDom();
 }
 

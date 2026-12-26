@@ -1741,8 +1741,113 @@ function createOpenChamberAttachmentSessionStarter(options = {}) {
   };
 }
 
-// src/service/sessions.ts
+// src/service/models.ts
 import { readFile as readFile4 } from "node:fs/promises";
+var EMPTY_MODEL_CATALOG = { defaultModel: null, variants: {} };
+function trimmed(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function modelCatalogKey(providerID, modelID) {
+  return `${providerID}/${modelID}`;
+}
+function catalogRowKey(row) {
+  const providerID = trimmed(row.providerID);
+  const modelID = trimmed(row.modelID) || trimmed(row.id);
+  if (!providerID || !modelID)
+    return null;
+  return modelCatalogKey(providerID, modelID);
+}
+function catalogVariantIDs(raw) {
+  let entries;
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (isRecord(raw)) {
+    entries = Object.keys(raw);
+  } else {
+    return [];
+  }
+  const variants = [];
+  const seen = new Set;
+  for (const entry of entries) {
+    const id = typeof entry === "string" ? entry.trim() : isRecord(entry) ? trimmed(entry.id) || trimmed(entry.name) : "";
+    if (!id || id.length > VARIANT_MAX || seen.has(id))
+      continue;
+    seen.add(id);
+    variants.push(id);
+  }
+  return variants;
+}
+function parseOpenChamberModelCatalog(modelsPayload, defaultModelPayload) {
+  const rows = Array.isArray(modelsPayload) ? modelsPayload : isRecord(modelsPayload) && Array.isArray(modelsPayload.data) ? modelsPayload.data : [];
+  const variants = {};
+  for (const raw of rows) {
+    if (!isRecord(raw))
+      continue;
+    const key = catalogRowKey(raw);
+    if (!key)
+      continue;
+    const ids = catalogVariantIDs(raw.variants);
+    const existing = variants[key];
+    if (!existing) {
+      variants[key] = ids;
+      continue;
+    }
+    for (const id of ids) {
+      if (!existing.includes(id))
+        existing.push(id);
+    }
+  }
+  const defaultRow = isRecord(defaultModelPayload) && isRecord(defaultModelPayload.data) ? defaultModelPayload.data : isRecord(defaultModelPayload) ? defaultModelPayload : null;
+  return {
+    defaultModel: defaultRow ? catalogRowKey(defaultRow) : null,
+    variants
+  };
+}
+async function fetchJson(fetchImpl, url, timeoutMs) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+  } catch (error) {
+    throw new Error(`OpenChamber's local API is unreachable: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) {
+    const detail = text.trim().slice(0, 200);
+    throw new Error(`OpenChamber answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+  }
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    throw new Error("OpenChamber returned invalid JSON from its local API.");
+  }
+}
+async function readOpenChamberModelCatalog(options = {}) {
+  const settingsPath = options.settingsPath ?? openChamberSettingsPath();
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 4000;
+  let settingsText = null;
+  try {
+    settingsText = await readFile4(settingsPath, "utf8");
+  } catch {
+    settingsText = null;
+  }
+  const port = settingsText ? parseOpenChamberDesktopPort(settingsText) : null;
+  if (port === null) {
+    throw new Error("OpenChamber desktop port is not available in settings.json.");
+  }
+  const base = `http://127.0.0.1:${port}`;
+  const [models, defaultModel] = await Promise.all([
+    fetchJson(fetchImpl, `${base}/api/model`, timeoutMs),
+    fetchJson(fetchImpl, `${base}/api/model/default`, timeoutMs).catch(() => null)
+  ]);
+  return parseOpenChamberModelCatalog(models, defaultModel);
+}
+
+// src/service/sessions.ts
+import { readFile as readFile5 } from "node:fs/promises";
 import { dirname, join as join4 } from "node:path";
 function asTrimmedString(value) {
   return typeof value === "string" ? value.trim() : "";
@@ -1944,7 +2049,7 @@ function mapOpenChamberSessions(items, projects, config) {
   }
   return synced;
 }
-async function fetchJson(fetchImpl, url, timeoutMs) {
+async function fetchJson2(fetchImpl, url, timeoutMs) {
   let response;
   try {
     response = await fetchImpl(url, {
@@ -1971,7 +2076,7 @@ async function fetchAllSessionItems(port, fetchImpl, timeoutMs) {
   let cursor = null;
   for (let page = 0;page < 100; page += 1) {
     const url = `http://127.0.0.1:${port}/api/session?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
-    const data = await fetchJson(fetchImpl, url, timeoutMs);
+    const data = await fetchJson2(fetchImpl, url, timeoutMs);
     let rows;
     let nextCursor = null;
     if (Array.isArray(data)) {
@@ -1997,7 +2102,7 @@ async function readOpenChamberSyncedSessions(options = {}) {
   const timeoutMs = options.timeoutMs ?? 5000;
   let settingsText = null;
   try {
-    settingsText = await readFile4(settingsPath, "utf8");
+    settingsText = await readFile5(settingsPath, "utf8");
   } catch {
     settingsText = null;
   }
@@ -2009,7 +2114,7 @@ async function readOpenChamberSyncedSessions(options = {}) {
   const config = parseSyncSettingsRecord(settingsText, dataDir);
   const [items, projectRows] = await Promise.all([
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
-    fetchJson(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null)
+    fetchJson2(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null)
   ]);
   return mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config);
 }
@@ -2113,10 +2218,16 @@ class KanbanService {
   log;
   readDefaults;
   readAgents;
+  readModels;
   markSessionWorkDone;
   readSessions;
   attachmentStore;
   startAttachments;
+  modelCatalogCache = null;
+  modelCatalogInflight = null;
+  modelCatalogFailureAt = null;
+  modelCatalogTtlMs = 60000;
+  modelCatalogFailureCooldownMs = 20000;
   markedSessions = new Set;
   workMarkedSessions = new Set;
   lastSessionSyncError = null;
@@ -2132,6 +2243,7 @@ class KanbanService {
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
+    this.readModels = options.readModels ?? readOpenChamberModelCatalog;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
     this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
     this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
@@ -2161,6 +2273,32 @@ class KanbanService {
   }
   getAgents() {
     return this.readAgents();
+  }
+  getModels() {
+    const now = this.now();
+    const cached = this.modelCatalogCache;
+    if (cached && now - cached.fetchedAt < this.modelCatalogTtlMs) {
+      return Promise.resolve(cached.value);
+    }
+    if (this.modelCatalogFailureAt !== null && now - this.modelCatalogFailureAt < this.modelCatalogFailureCooldownMs) {
+      return Promise.resolve(cached?.value ?? EMPTY_MODEL_CATALOG);
+    }
+    if (this.modelCatalogInflight)
+      return this.modelCatalogInflight;
+    this.modelCatalogInflight = (async () => {
+      try {
+        const value = await this.readModels();
+        this.modelCatalogFailureAt = null;
+        this.modelCatalogCache = { value, fetchedAt: this.now() };
+        return value;
+      } catch {
+        this.modelCatalogFailureAt = this.now();
+        return this.modelCatalogCache?.value ?? EMPTY_MODEL_CATALOG;
+      } finally {
+        this.modelCatalogInflight = null;
+      }
+    })();
+    return this.modelCatalogInflight;
   }
   newAttemptId() {
     return `att_${this.newId()}`;
@@ -2806,7 +2944,7 @@ function createOpenChamberDictationTranscriber(options = {}) {
 }
 
 // src/service/store.ts
-import { mkdir as mkdir2, open as open2, readFile as readFile5, rename as rename2, unlink as unlink2 } from "node:fs/promises";
+import { mkdir as mkdir2, open as open2, readFile as readFile6, rename as rename2, unlink as unlink2 } from "node:fs/promises";
 import { join as join5 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
@@ -2841,7 +2979,7 @@ class StateStore {
   async load(now) {
     let raw;
     try {
-      raw = await readFile5(this.filePath, "utf8");
+      raw = await readFile6(this.filePath, "utf8");
     } catch (error) {
       if (isNotFound2(error)) {
         this.state = emptyState();
@@ -3033,8 +3171,19 @@ async function handleRequest(req, res, options) {
     if (method !== "GET")
       return methodNotAllowed(res, ["GET"]);
     const snapshot = service.getState();
-    const [defaults, agents] = await Promise.all([service.getDefaults(), service.getAgents()]);
-    sendJson(res, 200, { ok: true, state: snapshot.state, storageError: snapshot.storageError, defaults, agents });
+    const [defaults, agents, modelCatalog] = await Promise.all([
+      service.getDefaults(),
+      service.getAgents(),
+      service.getModels()
+    ]);
+    sendJson(res, 200, {
+      ok: true,
+      state: snapshot.state,
+      storageError: snapshot.storageError,
+      defaults,
+      agents,
+      modelCatalog
+    });
     return;
   }
   if (path === "/cards") {
