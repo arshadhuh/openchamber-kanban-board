@@ -85,6 +85,12 @@ const pendingActions = new Set<string>();
 let newCardBusy = false;
 let confirmRetryId: string | null = null;
 
+type MoveTarget = Extract<Column, 'draft' | 'ready' | 'done'>;
+type DragState = { cardId: string; targets: Column[] };
+let dragState: DragState | null = null;
+let dragFromControl = false;
+let dragEndedAt = 0;
+
 type Shell = {
   noticesEl: HTMLDivElement;
   boardHost: HTMLDivElement;
@@ -620,6 +626,29 @@ function renderAll(): void {
   renderBoard();
 }
 
+// Manual moves available by dragging a card to another section. Starting work,
+// retrying a failed start, and session-driven Review moves are not included.
+function manualMoveTargets(card: KanbanCard): MoveTarget[] {
+  if (card.column === 'draft') return ['ready'];
+  if (card.column === 'ready' && !card.linkedSessionId && !card.startAttempt) return ['draft'];
+  if (card.column === 'review') return ['done'];
+  return [];
+}
+
+function clearDragUi(): void {
+  root?.querySelectorAll('.card.is-dragging').forEach((el) => el.classList.remove('is-dragging'));
+  root?.querySelectorAll('.column.is-drop-target, .column.is-drop-hover').forEach((el) => {
+    el.classList.remove('is-drop-target', 'is-drop-hover');
+  });
+}
+
+function finishDrag(): void {
+  dragState = null;
+  dragFromControl = false;
+  dragEndedAt = performance.now();
+  clearDragUi();
+}
+
 function renderBoardState(kind: 'loading' | 'error'): HTMLElement {
   if (kind === 'loading') {
     return h(
@@ -644,6 +673,8 @@ function renderBoardState(kind: 'loading' | 'error'): HTMLElement {
 function renderBoard(): void {
   if (!shell) return;
   closeActiveMenu();
+  dragState = null;
+  dragFromControl = false;
   clear(shell.boardHost);
 
   if (board.status === 'loading' && !board.state) {
@@ -687,9 +718,38 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
   } else {
     for (const card of cards) body.append(renderCard(card));
   }
-  return h(
+  const section = h(
     'section',
-    { class: 'column', 'data-column': column, 'aria-label': `${label}, ${cards.length} ${cards.length === 1 ? 'card' : 'cards'}` },
+    {
+      class: 'column',
+      'data-column': column,
+      'aria-label': `${label}, ${cards.length} ${cards.length === 1 ? 'card' : 'cards'}`,
+      onDragOver: (event) => {
+        if (!dragState || !dragState.targets.includes(column)) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+        root?.querySelectorAll('.column.is-drop-hover').forEach((el) => {
+          if (el !== section) el.classList.remove('is-drop-hover');
+        });
+        section.classList.add('is-drop-hover');
+      },
+      onDragLeave: (event) => {
+        const next = event.relatedTarget;
+        if (next instanceof Node && section.contains(next)) return;
+        section.classList.remove('is-drop-hover');
+      },
+      onDrop: (event) => {
+        const active = dragState;
+        if (!active || !active.targets.includes(column)) return;
+        event.preventDefault();
+        const card = board.state?.cards.find((entry) => entry.id === active.cardId);
+        finishDrag();
+        if (!card || card.column === column) return;
+        if (column === 'draft' || column === 'ready' || column === 'done') {
+          void handleMove(card, column);
+        }
+      },
+    },
     h(
       'header',
       { class: 'column-head' },
@@ -699,6 +759,7 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
     ),
     body,
   );
+  return section;
 }
 
 function isCardPending(cardId: string): boolean {
@@ -942,7 +1003,6 @@ function renderCard(card: KanbanCard): HTMLElement {
     };
 
     if (card.column === 'draft') {
-      add('Move to Ready', () => void handleMove(card, 'ready'), { variant: 'primary', icon: 'arrowRight' });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'ready') {
       add('Start work', () => void handleStart(card), {
@@ -951,7 +1011,6 @@ function renderCard(card: KanbanCard): HTMLElement {
         loading: pendingAction === 'start',
         title: "Starts a new OpenChamber session in the card's project.",
       });
-      add('Move to Draft', () => void handleMove(card, 'draft'), { variant: 'secondary', icon: 'arrowLeft' });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'in-progress') {
       if (card.linkedSessionId) {
@@ -979,11 +1038,6 @@ function renderCard(card: KanbanCard): HTMLElement {
       if (card.linkedSessionId) {
         add('Open session', () => void handleOpenSession(card), { variant: 'primary', icon: 'open' });
       }
-      add('Move to Done', () => void handleMove(card, 'done'), {
-        variant: 'secondary',
-        icon: 'check',
-        title: 'Done is final and is never changed automatically.',
-      });
       add('Delete', () => openDeleteDialog(card), { variant: 'ghost-danger', icon: 'trash' });
     } else if (card.column === 'done') {
       if (card.linkedSessionId) {
@@ -997,7 +1051,8 @@ function renderCard(card: KanbanCard): HTMLElement {
 
   // The whole card is the edit/open target. Buttons inside the card keep
   // their own click behavior, and Done cards (which cannot be edited) open
-  // their linked session instead.
+  // their linked session instead. Draft/Ready/Review cards can also be
+  // dragged onto their valid target sections.
   const cardAction = confirmingRetry || busy
     ? null
     : card.column === 'done'
@@ -1005,18 +1060,57 @@ function renderCard(card: KanbanCard): HTMLElement {
         ? () => void handleOpenSession(card)
         : null
       : () => openEditorForEdit(card.id);
+  const moveTargets = confirmingRetry || busy ? [] : manualMoveTargets(card);
+  const draggable = moveTargets.length > 0;
 
   return h(
     'article',
     {
-      class: `card${cardAction ? ' is-clickable' : ''}`,
+      class: `card${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
       'data-card-id': card.id,
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
-      title: cardAction ? (card.column === 'done' ? 'Open session' : 'Edit card') : undefined,
+      draggable,
+      title: cardAction
+        ? card.column === 'done'
+          ? 'Open session'
+          : draggable
+            ? 'Click to edit · Drag to move'
+            : 'Edit card'
+        : undefined,
+      onPointerDown: draggable
+        ? (event) => {
+            const target = event.target;
+            dragFromControl = target instanceof Element && Boolean(target.closest('button, a, input, select, textarea'));
+          }
+        : undefined,
+      onDragStart: draggable
+        ? (event) => {
+            if (dragFromControl) {
+              event.preventDefault();
+              return;
+            }
+            const transfer = event.dataTransfer;
+            if (!transfer) return;
+            dragState = { cardId: card.id, targets: moveTargets };
+            transfer.effectAllowed = 'move';
+            transfer.setData('text/plain', card.id);
+            const article = event.currentTarget as HTMLElement;
+            // Defer the fade so the browser captures a full-opacity drag image.
+            window.setTimeout(() => {
+              if (dragState?.cardId === card.id) article.classList.add('is-dragging');
+            }, 0);
+            root?.querySelectorAll<HTMLElement>('.column').forEach((section) => {
+              const column = section.dataset.column;
+              if (column && (moveTargets as readonly string[]).includes(column)) section.classList.add('is-drop-target');
+            });
+          }
+        : undefined,
+      onDragEnd: draggable ? () => finishDrag() : undefined,
       onClick: cardAction
         ? (event) => {
             if (!cardAction) return;
+            if (dragEndedAt > 0 && performance.now() - dragEndedAt < 250) return;
             const target = event.target;
             if (target instanceof Element && target.closest('button, a, input, select, textarea')) return;
             if (window.getSelection()?.toString()) return;
@@ -1069,7 +1163,7 @@ async function runCardAction(cardId: string, action: string, fn: () => Promise<v
   }
 }
 
-function handleMove(card: KanbanCard, to: 'ready' | 'draft' | 'done'): Promise<void> {
+function handleMove(card: KanbanCard, to: MoveTarget): Promise<void> {
   return runCardAction(card.id, to, async () => {
     if (to === 'ready') {
       const problem = readinessError(card);

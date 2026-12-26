@@ -398,6 +398,29 @@ textarea {
   outline-offset: 2px;
 }
 
+.card.is-draggable {
+  cursor: grab;
+}
+
+.card.is-draggable:active {
+  cursor: grabbing;
+}
+
+.card.is-dragging {
+  opacity: 0.45;
+}
+
+.column.is-drop-target {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--kb-primary) 42%, var(--kb-border));
+}
+
+.column.is-drop-hover {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--kb-primary) 72%, var(--kb-border));
+  background: color-mix(in srgb, var(--kb-primary) 6%, color-mix(in srgb, var(--kb-elevated) 58%, var(--kb-bg)));
+}
+
 .card[data-column='done'] {
   background: color-mix(in srgb, var(--kb-elevated) 62%, var(--kb-bg));
 }

@@ -16,6 +16,7 @@ type Props = {
   disabled?: boolean;
   hidden?: boolean;
   readOnly?: boolean;
+  draggable?: boolean;
   maxLength?: number;
   rows?: number;
   spellcheck?: boolean;
@@ -43,6 +44,11 @@ type Props = {
   onBlur?: (event: FocusEvent) => void;
   onFocus?: (event: FocusEvent) => void;
   onPointerDown?: (event: PointerEvent) => void;
+  onDragStart?: (event: DragEvent) => void;
+  onDragEnd?: (event: DragEvent) => void;
+  onDragOver?: (event: DragEvent) => void;
+  onDragLeave?: (event: DragEvent) => void;
+  onDrop?: (event: DragEvent) => void;
   [key: `data-${string}`]: string | undefined;
 };
 
@@ -66,7 +72,12 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       else if (key === 'onBlur') node.addEventListener('blur', value as EventListener);
       else if (key === 'onFocus') node.addEventListener('focus', value as EventListener);
       else if (key === 'onPointerDown') node.addEventListener('pointerdown', value as EventListener);
-      else if (key === 'disabled' || key === 'hidden' || key === 'readOnly' || key === 'spellcheck') {
+      else if (key === 'onDragStart') node.addEventListener('dragstart', value as EventListener);
+      else if (key === 'onDragEnd') node.addEventListener('dragend', value as EventListener);
+      else if (key === 'onDragOver') node.addEventListener('dragover', value as EventListener);
+      else if (key === 'onDragLeave') node.addEventListener('dragleave', value as EventListener);
+      else if (key === 'onDrop') node.addEventListener('drop', value as EventListener);
+      else if (key === 'disabled' || key === 'hidden' || key === 'readOnly' || key === 'spellcheck' || key === 'draggable') {
         (node as unknown as Record<string, unknown>)[key] = Boolean(value);
       } else if (key === 'value') (node as HTMLInputElement).value = String(value);
       else if (key === 'maxLength' || key === 'rows' || key === 'tabIndex') {
