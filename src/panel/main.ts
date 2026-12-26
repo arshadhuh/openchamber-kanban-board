@@ -1188,27 +1188,29 @@ function renderCard(card: KanbanCard): HTMLElement {
     parts.push(h('p', { class: 'card-error-text', text: attempt.error }));
   }
 
-  const modelText = previewModelLabel(card.model, card.variant);
-  const fullModelText = modelLabel(card.model, card.variant);
   const agentText = agentLabel(card.agent);
-  const modelOverridden = Boolean(card.model || card.variant);
-  parts.push(
-    h(
-      'dl',
-      { class: 'card-meta' },
+  const metaItems: Node[] = [];
+  if (card.column !== 'done') {
+    const modelText = previewModelLabel(card.model, card.variant);
+    const fullModelText = modelLabel(card.model, card.variant);
+    const modelOverridden = Boolean(card.model || card.variant);
+    metaItems.push(
       h('dt', { text: 'Model:' }),
       h('dd', {
         class: modelOverridden ? 'is-override' : '',
         text: modelText,
         title: modelOverridden ? fullModelText : `OpenChamber default: ${fullModelText}`,
       }),
-      h('dt', { text: 'Agent:' }),
-      h('dd', {
-        text: agentText,
-        title: card.agent ? agentText : `OpenChamber default: ${agentText}`,
-      }),
-    ),
+    );
+  }
+  metaItems.push(
+    h('dt', { text: 'Agent:' }),
+    h('dd', {
+      text: agentText,
+      title: card.agent ? agentText : `OpenChamber default: ${agentText}`,
+    }),
   );
+  parts.push(h('dl', { class: 'card-meta' }, ...metaItems));
 
   const endLabel = card.doneAt !== null ? 'Done' : card.linkedAt !== null ? 'Started' : 'Updated';
   const endTime = card.doneAt ?? card.linkedAt ?? card.updatedAt;
@@ -1246,10 +1248,16 @@ function renderCard(card: KanbanCard): HTMLElement {
     );
   }
 
-  // The whole card opens the editor modal (read-only for Done cards), which
-  // holds the card-level actions (Open session, Retry start, Delete). Cards
-  // are moved by dragging them onto valid target sections.
-  const cardAction = busy ? null : () => openEditorForEdit(card.id);
+  // Clicking a linked Done card opens its OpenChamber session directly. Other
+  // cards open the editor modal (read-only for Done cards without a session),
+  // which holds the card-level actions (Open session, Retry start, Delete).
+  // Cards are moved by dragging them onto valid target sections.
+  const opensDoneSession = card.column === 'done' && Boolean(card.linkedSessionId);
+  const cardAction = busy
+    ? null
+    : opensDoneSession
+      ? () => void handleOpenSession(card)
+      : () => openEditorForEdit(card.id);
   const moveTargets = busy ? [] : manualMoveTargets(card);
   const draggable = moveTargets.length > 0;
 
@@ -1261,11 +1269,13 @@ function renderCard(card: KanbanCard): HTMLElement {
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
       title: cardAction
-        ? draggable
-          ? 'Click to open · Drag sideways to scroll · Drag up/down to move'
-          : card.column === 'done'
-            ? 'Open card'
-            : 'Edit card'
+        ? opensDoneSession
+          ? 'Open session'
+          : draggable
+            ? 'Click to open · Drag sideways to scroll · Drag up/down to move'
+            : card.column === 'done'
+              ? 'Open card'
+              : 'Edit card'
         : undefined,
       onPointerDown: (event) => beginCardPointerDrag(event, card, moveTargets),
       onClick: cardAction
@@ -1816,7 +1826,7 @@ function openEditorOverlay(): void {
       ),
     );
     controls.push(modelField, variantField, agentField);
-  } else {
+  } else if (e.column !== 'done') {
     const modelText = modelLabel(e.model, e.variant);
     const agentText = agentLabel(e.agent);
     controls.push(
