@@ -1190,7 +1190,7 @@ function renderCard(card: KanbanCard): HTMLElement {
 
   const agentText = agentLabel(card.agent);
   const metaItems: Node[] = [];
-  if (card.column !== 'done') {
+  if (card.column === 'draft' || card.column === 'ready') {
     const modelText = previewModelLabel(card.model, card.variant);
     const fullModelText = modelLabel(card.model, card.variant);
     const modelOverridden = Boolean(card.model || card.variant);
@@ -1248,14 +1248,15 @@ function renderCard(card: KanbanCard): HTMLElement {
     );
   }
 
-  // Clicking a linked Done card opens its OpenChamber session directly. Other
-  // cards open the editor modal (read-only for Done cards without a session),
-  // which holds the card-level actions (Open session, Retry start, Delete).
-  // Cards are moved by dragging them onto valid target sections.
-  const opensDoneSession = card.column === 'done' && Boolean(card.linkedSessionId);
+  // Clicking a linked In Progress, Review, or Done card opens its OpenChamber
+  // session directly. Draft/Ready cards and unlinked cards open the editor
+  // modal, which holds the card-level actions (Open session, Retry start,
+  // Delete). Cards are moved by dragging them onto valid target sections.
+  const opensLinkedSession =
+    card.column !== 'draft' && card.column !== 'ready' && Boolean(card.linkedSessionId);
   const cardAction = busy
     ? null
-    : opensDoneSession
+    : opensLinkedSession
       ? () => void handleOpenSession(card)
       : () => openEditorForEdit(card.id);
   const moveTargets = busy ? [] : manualMoveTargets(card);
@@ -1269,7 +1270,7 @@ function renderCard(card: KanbanCard): HTMLElement {
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
       title: cardAction
-        ? opensDoneSession
+        ? opensLinkedSession
           ? 'Open session'
           : draggable
             ? 'Click to open · Drag sideways to scroll · Drag up/down to move'
@@ -1826,28 +1827,6 @@ function openEditorOverlay(): void {
       ),
     );
     controls.push(modelField, variantField, agentField);
-  } else if (e.column !== 'done') {
-    const modelText = modelLabel(e.model, e.variant);
-    const agentText = agentLabel(e.agent);
-    controls.push(
-      h(
-        'div',
-        { class: 'defaults-box' },
-        h(
-          'div',
-          { class: 'defaults-line' },
-          h('span', { class: 'defaults-key', text: 'Model:' }),
-          h('span', { class: `defaults-val${e.model || e.variant ? ' is-override' : ''}`, text: modelText }),
-        ),
-        h(
-          'div',
-          { class: 'defaults-line' },
-          h('span', { class: 'defaults-key', text: 'Agent:' }),
-          h('span', { class: 'defaults-val', text: agentText }),
-        ),
-        h('p', { class: 'defaults-note', text: 'Model, thinking, agent, and project are locked once work starts.' }),
-      ),
-    );
   }
 
   const formErrorText = h('span', { class: 'form-error-message' });
