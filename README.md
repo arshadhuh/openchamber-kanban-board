@@ -51,7 +51,7 @@ There is no files, network, notifications, transcript or answer-answering permis
   - `turn-failed` → **Review · Failed**.
   - `turn-started` on a Review card → back to **In Progress** (answering a question, sending another prompt, retrying, and automatic continuations all count as a new turn).
   - While a card is in Review, events may update its reason, but only a new turn changes its column. Moving a card to Review never stops, pauses, or archives its session.
-- **Review → Done** is manual (drag the card to Done) and final. Clicking a Done card opens a read-only modal. Events and reconciliation never change Done cards.
+- **Review → Done** is manual (drag the card to Done) and final. Moving a card to Done also marks its linked session as done in OpenChamber's built-in **In work** list (the same state as the sidebar's green check / **Mark done**), so it leaves In work. In Progress and Review sessions appear in In work through OpenChamber's normal automatic tracking. Clicking a Done card opens a read-only modal. Events and reconciliation never change Done cards.
 - **Delete** lives inside the card's modal (not on the card face), asks for confirmation, and never deletes the session. Deleting a card that is in Review · Needs input clears its sidebar mark.
 - **Open session** lives in the card's modal for every linked card.
 - **Sidebar marks** are rebuilt from saved state when the service starts and whenever the board opens / reconciles. One mark remains for a session while any linked card in Review · Needs input points to it.
@@ -63,6 +63,7 @@ There is no files, network, notifications, transcript or answer-answering permis
 - Agents are discovered from OpenChamber/OpenCode's config files (`~/.config/opencode/agents`, `~/.config/opencode/agent`, and inline `opencode.json` `agent`/`agents` entries); subagent-only, hidden, or disabled entries are skipped. Newly added agents appear in the dropdown after the board reloads `/state`. An unknown agent (for example one removed from config) still shows on cards that already reference it and makes start fail cleanly.
 - Default model/thinking/agent values are read from `~/.config/openchamber/settings.json` (`defaultModel` / `defaultVariant` / `defaultAgent`). If that file is unreadable or a key is unset, the UI falls back to "OpenChamber default" (or `default` for thinking).
 - OpenChamber's model picker follows the currently open project, not necessarily the card's chip. A model unavailable in the card's target project fails at start, and the card can return to Ready.
+- OpenChamber's In work state is stored in session metadata (`openchamber.work`). OpenChamber 2.12 has no guest host call for writing it, so the service posts the **Mark done** metadata patch to OpenChamber's local desktop API (`127.0.0.1:<desktopLocalPort>`) using the port saved in `settings.json`. If the local API is unreachable or protected by a UI password, the card still moves and the failure is only logged; Done cards are retried on reconciliation once per service run.
 - `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
 - Session events are at-most-once and are not replayed after downtime. Reconciliation restores current busy/idle/waiting state, but a failure that happened while OpenChamber was down can appear as Finished.
 - A failed start can leave an unsent session if OpenChamber created it but failed before returning its ID. Retry start warns before trying again; the extension never retries by itself.
@@ -117,6 +118,7 @@ The service also calls OpenChamber through `createServiceHost({ env })`:
 - `sessions.status(sessionId)` — reconciliation only.
 - `setMark({ sessionId }, { icon: 'question-line', tone: 'warning', text: 'Needs input' } | null)`.
 - `emit('state-changed', { at })` — open panels reload `/state`.
+- `POST http://127.0.0.1:<desktopLocalPort>/api/openchamber/sessions/:sessionId/metadata` — marks a session done in OpenChamber's In work list (`{ patch: { openchamber: { work: { state: 'done', doneAt, suggestDoneAt: null } } }, directory? }`) when a card moves to Done, and for Done cards not yet marked when reconciling. `desktopLocalPort` is read from OpenChamber's `settings.json` (`OPENCHAMBER_DATA_DIR` overrides the data directory when set).
 
 ## Development
 
@@ -133,11 +135,11 @@ bun run verify        # all of the above in order
 Source layout:
 
 - `src/shared/domain.ts` — pure state machine, locking rules, event mapping, reconciliation mapping, stored-state validation.
-- `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile), `http.ts` (loopback routes), `main.ts` (env + host client).
+- `src/service/` — `store.ts` (atomic JSON persistence), `app.ts` (service logic, start flow, marks, reconcile), `work.ts` (OpenChamber In work done marker), `http.ts` (loopback routes), `main.ts` (env + host client).
 - `src/panel/` — `main.ts` (panel UI), `dom.ts` (DOM/menu helpers), `../panel/styles.css`, `../panel/index.html`.
 - `panel/` and `service/` hold the committed built bundles OpenChamber installs.
 - Panels run in a sandboxed iframe with `sandbox allow-scripts` and no `allow-forms`. Dialogs therefore use `<div role="dialog">` with button click handlers (and Enter handlers on single-line inputs), never native `<form>` submission.
-- `test/domain.test.ts` — unit tests.
+- `test/domain.test.ts`, `test/work.test.ts`, `test/defaults.test.ts`, `test/agents.test.ts` — unit tests.
 - `scripts/smoke.ts` — end-to-end service smoke test (every route, failure, duplicate start, unlock restriction, restart persistence, mark restore, unreadable state guard).
 
 `.scratch/ui-harness/` is a local browser preview harness (ignored by Git) used to verify the panel against the built service; it is not part of the extension package.

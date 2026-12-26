@@ -28,6 +28,7 @@ import {
 import { readOpenChamberAgents } from './agents.ts';
 import { readOpenChamberDefaults, type OpenChamberDefaults } from './defaults.ts';
 import { StateStore, type Mutation } from './store.ts';
+import { createOpenChamberWorkMarker, type SessionWorkMarker } from './work.ts';
 
 export const STATE_CHANGED_TOPIC = 'state-changed';
 
@@ -117,6 +118,7 @@ export type KanbanServiceOptions = {
   log?: (message: string) => void;
   readDefaults?: () => Promise<OpenChamberDefaults>;
   readAgents?: () => Promise<string[]>;
+  markSessionWorkDone?: SessionWorkMarker;
 };
 
 export class KanbanService {
@@ -127,8 +129,10 @@ export class KanbanService {
   private readonly log: (message: string) => void;
   private readonly readDefaults: () => Promise<OpenChamberDefaults>;
   private readonly readAgents: () => Promise<string[]>;
+  private readonly markSessionWorkDone: SessionWorkMarker;
 
   private readonly markedSessions = new Set<string>();
+  private readonly workMarkedSessions = new Set<string>();
   private readonly effects = new Set<Promise<void>>();
   private effectChain: Promise<void> = Promise.resolve();
   private reconcileChain: Promise<unknown> = Promise.resolve();
@@ -142,6 +146,7 @@ export class KanbanService {
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
+    this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
   }
 
   async init(): Promise<{ interruptedIds: string[] }> {
@@ -211,6 +216,9 @@ export class KanbanService {
       const result = applyTransition(draft, cardId, body.to, expectedRevision, this.now());
       return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (card.column === 'done') {
+      this.enqueueEffect(() => this.markDoneSessionWork(card));
+    }
     return { card };
   }
 
@@ -399,6 +407,12 @@ export class KanbanService {
         ? "Couldn't check 1 linked session. That card was left unchanged."
         : `Couldn't check ${errors.length} linked sessions. Those cards were left unchanged.`;
 
+    // Mark Done cards' sessions as done in OpenChamber's In work list, then
+    // rebuild marks from saved cards and tell open panels to reload. Retrying
+    // Done cards here covers cards that were already Done on startup and any
+    // earlier metadata write that failed.
+    this.enqueueEffect(() => this.syncDoneSessionWork());
+
     // Rebuild marks from saved cards and tell open panels to reload. Setting a
     // mark to the same value is free for the host, so reconciliation always
     // re-asserts desired marks (and retries any that failed earlier).
@@ -463,6 +477,33 @@ export class KanbanService {
         }
       }
     }
+  }
+
+  private async markDoneSessionWork(card: Card): Promise<void> {
+    const sessionId = card.linkedSessionId;
+    if (!sessionId) return;
+    try {
+      await this.markSessionWorkDone({
+        sessionId,
+        directory: card.linkedDirectory,
+        doneAt: card.doneAt ?? this.now(),
+      });
+      this.workMarkedSessions.add(sessionId);
+    } catch (error) {
+      this.log(`Could not mark session ${sessionId} as done in OpenChamber: ${describeError(error)}`);
+    }
+  }
+
+  private async syncDoneSessionWork(): Promise<void> {
+    const cards = this.store.getState().cards.filter(
+      (card) => card.column === 'done'
+        && card.linkedSessionId !== null
+        && !this.workMarkedSessions.has(card.linkedSessionId),
+    );
+    if (cards.length === 0) return;
+    await mapWithConcurrency(cards, 4, async (card) => {
+      await this.markDoneSessionWork(card);
+    });
   }
 
   /** Test helper: wait for queued mark and state-changed work to settle. */

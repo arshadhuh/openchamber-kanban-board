@@ -1192,7 +1192,7 @@ async function readOpenChamberAgents(dirs = defaultAgentDirs(), configPath = def
 // src/service/defaults.ts
 import { readFile as readFile2 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { join as join2 } from "node:path";
+import { join as join2, resolve } from "node:path";
 var EMPTY_DEFAULTS = { model: null, variant: null, agent: null };
 function cleanDefault(value) {
   if (typeof value !== "string")
@@ -1216,8 +1216,24 @@ function parseOpenChamberSettings(text) {
     agent: cleanDefault(record.defaultAgent)
   };
 }
-function openChamberSettingsPath() {
-  return join2(homedir2(), ".config", "openchamber", "settings.json");
+function parseOpenChamberDesktopPort(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const port = parsed.desktopLocalPort;
+  return typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+function openChamberDataDir(env = process.env) {
+  const configured = env.OPENCHAMBER_DATA_DIR?.trim();
+  return configured ? resolve(configured) : join2(homedir2(), ".config", "openchamber");
+}
+function openChamberSettingsPath(env = process.env) {
+  return join2(openChamberDataDir(env), "settings.json");
 }
 async function readOpenChamberDefaults(settingsPath = openChamberSettingsPath()) {
   try {
@@ -1225,6 +1241,58 @@ async function readOpenChamberDefaults(settingsPath = openChamberSettingsPath())
   } catch {
     return { ...EMPTY_DEFAULTS };
   }
+}
+async function readOpenChamberLocalPort(settingsPath = openChamberSettingsPath()) {
+  try {
+    return parseOpenChamberDesktopPort(await readFile2(settingsPath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+// src/service/work.ts
+function sessionWorkDoneBody(doneAt) {
+  return {
+    patch: {
+      openchamber: {
+        work: {
+          state: "done",
+          doneAt,
+          suggestDoneAt: null
+        }
+      }
+    }
+  };
+}
+function createOpenChamberWorkMarker(options = {}) {
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  return async ({ sessionId, directory, doneAt }) => {
+    const port = await readOpenChamberLocalPort(options.settingsPath ?? openChamberSettingsPath());
+    if (port === null) {
+      throw new Error("OpenChamber desktop port is not available in settings.json.");
+    }
+    const body = sessionWorkDoneBody(doneAt);
+    if (directory)
+      body.directory = directory;
+    const url = `http://127.0.0.1:${port}/api/openchamber/sessions/${encodeURIComponent(sessionId)}/metadata`;
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (error) {
+      throw new Error(`OpenChamber's local API is unreachable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).trim().slice(0, 200);
+      throw new Error(`OpenChamber answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    }
+    await response.text().catch(() => "");
+  };
 }
 
 // src/service/app.ts
@@ -1281,7 +1349,9 @@ class KanbanService {
   log;
   readDefaults;
   readAgents;
+  markSessionWorkDone;
   markedSessions = new Set;
+  workMarkedSessions = new Set;
   effects = new Set;
   effectChain = Promise.resolve();
   reconcileChain = Promise.resolve();
@@ -1294,6 +1364,7 @@ class KanbanService {
     this.log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
     this.readDefaults = options.readDefaults ?? readOpenChamberDefaults;
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
+    this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
   }
   async init() {
     const loaded = await this.store.load(this.now());
@@ -1353,6 +1424,9 @@ class KanbanService {
       const result = applyTransition(draft, cardId, body.to, expectedRevision, this.now());
       return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (card.column === "done") {
+      this.enqueueEffect(() => this.markDoneSessionWork(card));
+    }
     return { card };
   }
   async startCard(cardId, input) {
@@ -1510,6 +1584,7 @@ class KanbanService {
       error: check.error
     }));
     const notice = errors.length === 0 ? null : errors.length === 1 ? "Couldn't check 1 linked session. That card was left unchanged." : `Couldn't check ${errors.length} linked sessions. Those cards were left unchanged.`;
+    this.enqueueEffect(() => this.syncDoneSessionWork());
     this.schedulePublish(true);
     return {
       ok: true,
@@ -1567,6 +1642,29 @@ class KanbanService {
         }
       }
     }
+  }
+  async markDoneSessionWork(card) {
+    const sessionId = card.linkedSessionId;
+    if (!sessionId)
+      return;
+    try {
+      await this.markSessionWorkDone({
+        sessionId,
+        directory: card.linkedDirectory,
+        doneAt: card.doneAt ?? this.now()
+      });
+      this.workMarkedSessions.add(sessionId);
+    } catch (error) {
+      this.log(`Could not mark session ${sessionId} as done in OpenChamber: ${describeError(error)}`);
+    }
+  }
+  async syncDoneSessionWork() {
+    const cards = this.store.getState().cards.filter((card) => card.column === "done" && card.linkedSessionId !== null && !this.workMarkedSessions.has(card.linkedSessionId));
+    if (cards.length === 0)
+      return;
+    await mapWithConcurrency(cards, 4, async (card) => {
+      await this.markDoneSessionWork(card);
+    });
   }
   async flushEffects() {
     for (let i = 0;i < 20; i += 1) {

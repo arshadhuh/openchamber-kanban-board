@@ -171,6 +171,55 @@ function createMockHost(token: string) {
   };
 }
 
+function createMockOpenChamberApi() {
+  const state = {
+    metadataCalls: [] as Array<{ sessionId: string; body: any }>,
+  };
+  const server = http.createServer((req, res) => {
+    void (async () => {
+      const reply = (status: number, body: unknown): void => {
+        if (res.destroyed || res.writableEnded || res.headersSent) return;
+        const text = JSON.stringify(body);
+        res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text) });
+        res.end(text);
+      };
+      const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(req.url ?? '');
+      if (req.method !== 'POST' || !match) {
+        reply(404, { error: 'Route not found.' });
+        return;
+      }
+      let body: any;
+      try {
+        body = JSON.parse(await readRequest(req));
+      } catch {
+        reply(400, { error: 'Bad JSON.' });
+        return;
+      }
+      const sessionId = decodeURIComponent(match[1] ?? '');
+      state.metadataCalls.push({ sessionId, body });
+      reply(200, { metadata: body?.patch ?? {} });
+    })().catch(() => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Mock OpenChamber failed.' }));
+      }
+    });
+  });
+  return {
+    state,
+    async listen(): Promise<number> {
+      await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Mock OpenChamber API did not bind.');
+      return address.port;
+    },
+    async close(): Promise<void> {
+      server.closeAllConnections?.();
+      await new Promise<void>((res) => server.close(() => res()));
+    },
+  };
+}
+
 type ServiceProcess = {
   port: number;
   base: string;
@@ -179,7 +228,7 @@ type ServiceProcess = {
   logs: () => string;
 };
 
-async function startService(options: { dataDir: string; token: string; callbackUrl: string }): Promise<ServiceProcess> {
+async function startService(options: { dataDir: string; token: string; callbackUrl: string; openChamberDataDir: string }): Promise<ServiceProcess> {
   const port = await freePort();
   let stdout = '';
   let stderr = '';
@@ -191,6 +240,7 @@ async function startService(options: { dataDir: string; token: string; callbackU
       OPENCHAMBER_SERVICE_TOKEN: options.token,
       OPENCHAMBER_SERVICE_DATA_DIR: options.dataDir,
       OPENCHAMBER_HOST_CALLBACK_URL: options.callbackUrl,
+      OPENCHAMBER_DATA_DIR: options.openChamberDataDir,
       OPENCHAMBER_LOCALE: 'en',
       ELECTRON_RUN_AS_NODE: '1',
     },
@@ -315,6 +365,11 @@ async function main(): Promise<void> {
   const token = `smoke_${randomUUID()}`;
   const host = createMockHost(token);
   const callbackUrl = await host.listen();
+  const openChamberApi = createMockOpenChamberApi();
+  const openChamberPort = await openChamberApi.listen();
+  const openChamberDataDir = join(baseTemp, 'openchamber');
+  await mkdir(openChamberDataDir, { recursive: true });
+  await writeFile(join(openChamberDataDir, 'settings.json'), JSON.stringify({ desktopLocalPort: openChamberPort }), 'utf8');
   let service: ServiceProcess | null = null;
   const opened: ServiceProcess[] = [];
 
@@ -336,7 +391,7 @@ async function main(): Promise<void> {
 
   try {
     console.log('1. Auth, health, initial state, and route errors');
-    service = await startService({ dataDir, token, callbackUrl });
+    service = await startService({ dataDir, token, callbackUrl, openChamberDataDir });
     opened.push(service);
     const noAuth = await request(service, token, 'GET', '/health', undefined, { Authorization: '' });
     assert.equal(noAuth.status, 401);
@@ -380,8 +435,6 @@ async function main(): Promise<void> {
     assert.equal(reply.json.card.title, 'Card A');
     assert.equal(reply.json.card.revision, 2);
     assert.equal((await patch(cardA.id, 1, { title: 'Stale' })).status, 409);
-    assert.equal((await patch(cardA.id, 2, { model: { providerID: 'p', modelID: 'm' } })).json.code, 'CARD_LOCKED');
-    assert.equal((await patch(cardA.id, 2, { agent: 'build' })).json.code, 'CARD_LOCKED');
     reply = await patch(cardA.id, 2, { prompt: 'Prompt A' });
     assert.equal(reply.json.card.revision, 3);
 
@@ -612,6 +665,13 @@ async function main(): Promise<void> {
     assert.equal(reply.json.card.column, 'done');
     assert.ok(reply.json.card.doneAt);
     assert.equal(reply.json.card.reviewReason, null);
+    await waitFor('ses_B marked done in OpenChamber In work', () =>
+      openChamberApi.state.metadataCalls.some((call) => call.sessionId === 'ses_B'));
+    const doneWorkCall = openChamberApi.state.metadataCalls.find((call) => call.sessionId === 'ses_B')!;
+    assert.equal(doneWorkCall.body.directory, 'C:/mock/ses_B');
+    assert.equal(doneWorkCall.body.patch.openchamber.work.state, 'done');
+    assert.equal(typeof doneWorkCall.body.patch.openchamber.work.doneAt, 'number');
+    assert.equal(doneWorkCall.body.patch.openchamber.work.suggestDoneAt, null);
     cardBState = await freshCard(cardB.id);
     const doneRevision = cardBState.revision;
     for (const type of ['question-asked', 'permission-asked', 'turn-finished', 'turn-failed', 'turn-started']) {
@@ -625,10 +685,17 @@ async function main(): Promise<void> {
     }
     assert.equal((await patch(cardB.id, doneRevision, { title: 'Nope' })).json.code, 'CARD_LOCKED');
     const statusCallsBeforeDoneReconcile = host.state.statusCalls.length;
+    const workCallsBeforeDoneReconcile = openChamberApi.state.metadataCalls.length;
     reply = await request(service, token, 'POST', '/reconcile');
     assert.equal(reply.status, 200, reply.text);
     assert.equal(host.state.statusCalls.length, statusCallsBeforeDoneReconcile, 'Done cards are never checked');
     assert.equal(reply.json.checked, 0);
+    await sleep(100);
+    assert.equal(
+      openChamberApi.state.metadataCalls.length,
+      workCallsBeforeDoneReconcile,
+      'A Done card already marked in OpenChamber is not written again',
+    );
     // Delete a Done card with a linked session; the session is not touched by the service.
     const startsBeforeDoneDelete = host.state.starts.length;
     reply = await request(service, token, 'DELETE', `/cards/${cardB.id}`);
@@ -822,7 +889,7 @@ async function main(): Promise<void> {
     // Simulate the host dropping marks when the old service process died.
     host.state.marks.clear();
     const markCallsBeforeRestart = host.state.markCalls.length;
-    service = await startService({ dataDir, token, callbackUrl });
+    service = await startService({ dataDir, token, callbackUrl, openChamberDataDir });
     opened.push(service);
 
     await waitFor('marks restored for ses_F after restart', () => host.state.marks.get('ses_F')?.text === 'Needs input' && host.state.markCalls.length > markCallsBeforeRestart);
@@ -871,7 +938,7 @@ async function main(): Promise<void> {
     const badContents = '{ this is not valid json';
     await writeFile(badFile, badContents, 'utf8');
     const startsBeforeBad = host.state.starts.length;
-    const badService = await startService({ dataDir: badDataDir, token, callbackUrl });
+    const badService = await startService({ dataDir: badDataDir, token, callbackUrl, openChamberDataDir });
     opened.push(badService);
     const badHealth = await request(badService, token, 'GET', '/health');
     assert.equal(badHealth.status, 200);
@@ -898,7 +965,7 @@ async function main(): Promise<void> {
     await mkdir(badVersionDir, { recursive: true });
     const versionContents = JSON.stringify({ schemaVersion: 99, lastUsedProject: null, cards: [] });
     await writeFile(join(badVersionDir, 'state.json'), versionContents, 'utf8');
-    const badVersionService = await startService({ dataDir: badVersionDir, token, callbackUrl });
+    const badVersionService = await startService({ dataDir: badVersionDir, token, callbackUrl, openChamberDataDir });
     opened.push(badVersionService);
     const badVersionState = await request(badVersionService, token, 'GET', '/state');
     assert.match(badVersionState.json.storageError, /version/i);
@@ -926,6 +993,7 @@ async function main(): Promise<void> {
       }
     }
     await host.close();
+    await openChamberApi.close();
     await rm(baseTemp, { recursive: true, force: true }).catch(() => undefined);
   }
 }

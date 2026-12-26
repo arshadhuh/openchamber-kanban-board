@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 export type OpenChamberDefaults = {
   model: string | null;
@@ -32,8 +32,25 @@ export function parseOpenChamberSettings(text: string): OpenChamberDefaults {
   };
 }
 
-export function openChamberSettingsPath(): string {
-  return join(homedir(), '.config', 'openchamber', 'settings.json');
+export function parseOpenChamberDesktopPort(text: string): number | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const port = (parsed as Record<string, unknown>).desktopLocalPort;
+  return typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
+}
+
+export function openChamberDataDir(env: Record<string, string | undefined> = process.env): string {
+  const configured = env.OPENCHAMBER_DATA_DIR?.trim();
+  return configured ? resolve(configured) : join(homedir(), '.config', 'openchamber');
+}
+
+export function openChamberSettingsPath(env: Record<string, string | undefined> = process.env): string {
+  return join(openChamberDataDir(env), 'settings.json');
 }
 
 export async function readOpenChamberDefaults(settingsPath = openChamberSettingsPath()): Promise<OpenChamberDefaults> {
@@ -41,5 +58,13 @@ export async function readOpenChamberDefaults(settingsPath = openChamberSettings
     return parseOpenChamberSettings(await readFile(settingsPath, 'utf8'));
   } catch {
     return { ...EMPTY_DEFAULTS };
+  }
+}
+
+export async function readOpenChamberLocalPort(settingsPath = openChamberSettingsPath()): Promise<number | null> {
+  try {
+    return parseOpenChamberDesktopPort(await readFile(settingsPath, 'utf8'));
+  } catch {
+    return null;
   }
 }
