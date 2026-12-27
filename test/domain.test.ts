@@ -16,10 +16,12 @@ import {
   applyReconcileResults,
   applySessionDeleted,
   applySessionEvent,
+  applySessionSync,
   applySessionTitleSync,
   applyTransition,
   beginRetryStart,
   beginStart,
+  cardsForColumn,
   cleanAttachmentFilename,
   cleanAttachmentMimeType,
   computeDesiredMarkSessions,
@@ -40,6 +42,7 @@ import {
   type Card,
   type KanbanState,
   type SessionStatus,
+  type SyncedSession,
 } from '../src/shared/domain.ts';
 
 const NOW = 1_800_000_000_000;
@@ -1030,6 +1033,109 @@ describe('Session title sync', () => {
     expect(changed).toEqual({ changed: true, cardIds: ['card_1'] });
     expect(card.title).toBe('x'.repeat(TITLE_MAX));
     expect(card.revision).toBe(originalRevision + 1);
+  });
+});
+
+describe('Board column order', () => {
+  function makeDoneCard(id: string, createdAt: number, doneAt: number): Card {
+    return {
+      id,
+      title: id,
+      prompt: 'Finished task',
+      column: 'done',
+      project: DEMO_PROJECT,
+      model: null,
+      variant: null,
+      agent: null,
+      linkedSessionId: `ses_${id}`,
+      linkedDirectory: null,
+      linkedAt: createdAt,
+      reviewReason: null,
+      startAttempt: null,
+      createdAt,
+      updatedAt: doneAt,
+      startedAt: createdAt,
+      doneAt,
+      revision: 1,
+    };
+  }
+
+  test('Done lists the most recently finished card first by doneAt, not creation order', () => {
+    const state = emptyState();
+    state.cards.push(
+      makeDoneCard('card_new', NOW + 20, NOW + 100),
+      makeDoneCard('card_mid', NOW + 10, NOW + 300),
+      makeDoneCard('card_old', NOW, NOW + 200),
+    );
+
+    expect(cardsForColumn(state.cards, 'done').map((card) => card.id)).toEqual(['card_mid', 'card_old', 'card_new']);
+  });
+
+  test('equal doneAt timestamps keep the board creation/import order', () => {
+    const state = emptyState();
+    state.cards.push(
+      makeDoneCard('card_newer', NOW + 20, NOW + 200),
+      makeDoneCard('card_older', NOW, NOW + 200),
+    );
+
+    expect(cardsForColumn(state.cards, 'done').map((card) => card.id)).toEqual(['card_newer', 'card_older']);
+  });
+
+  test('other columns keep the board queue order, not the time they entered the column', () => {
+    const state = emptyState();
+    createCard(state, { title: 'Old task', prompt: 'First', project: DEMO_PROJECT }, { now: NOW, id: 'card_old' });
+    createCard(state, { title: 'New task', prompt: 'Second', project: DEMO_PROJECT }, { now: NOW + 1, id: 'card_new' });
+    expect(cardsForColumn(state.cards, 'draft').map((card) => card.id)).toEqual(['card_new', 'card_old']);
+    expect(cardsForColumn(state.cards, 'done')).toEqual([]);
+
+    applyTransition(state, 'card_old', 'ready', 1, NOW + 2);
+    applyTransition(state, 'card_new', 'ready', 1, NOW + 3);
+    expect(cardsForColumn(state.cards, 'ready').map((card) => card.id)).toEqual(['card_new', 'card_old']);
+    expect(cardsForColumn(state.cards, 'draft')).toEqual([]);
+  });
+
+  test('imported Done cards are ordered by OpenChamber done time', () => {
+    const state = emptyState();
+    state.cards.push(makeDoneCard('card_board', NOW + 5, NOW + 250));
+    const synced: SyncedSession[] = [
+      {
+        sessionId: 'ses_done_old',
+        title: 'Finished long ago but updated recently',
+        directory: null,
+        project: DEMO_PROJECT,
+        workState: 'done',
+        doneAt: NOW + 50,
+        createdAt: NOW + 10,
+        updatedAt: NOW + 900,
+        model: null,
+        variant: null,
+        agent: null,
+      },
+      {
+        sessionId: 'ses_done_new',
+        title: 'Finished last',
+        directory: null,
+        project: DEMO_PROJECT,
+        workState: 'done',
+        doneAt: NOW + 500,
+        createdAt: NOW,
+        updatedAt: NOW + 500,
+        model: null,
+        variant: null,
+        agent: null,
+      },
+    ];
+    let counter = 0;
+    applySessionSync(state, synced, { now: NOW + 1000, newId: () => `card_imported_${++counter}` });
+
+    // The import queue puts the recently updated session first...
+    expect(state.cards.map((card) => card.linkedSessionId)).toEqual(['ses_done_old', 'ses_done_new', 'ses_card_board']);
+    // ...but Done display order follows OpenChamber's done time.
+    expect(cardsForColumn(state.cards, 'done').map((card) => card.linkedSessionId)).toEqual([
+      'ses_done_new',
+      'ses_card_board',
+      'ses_done_old',
+    ]);
   });
 });
 

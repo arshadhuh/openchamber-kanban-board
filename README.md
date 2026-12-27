@@ -94,7 +94,7 @@ There is no files, network, notifications, transcript, or answer-reading permiss
 
 - Sidebar sync, title sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error or stay pending; the board keeps working. Adding a project opens your system's folder picker (on Linux it uses `zenity` or `kdialog`).
 - Pinning extension-opened sessions into separate tabs and closing a session tab on Review → Done use a local OpenChamber host patch (`scripts/patch-openchamber-newtab.ts`). Without it, the board still works; opening a session may reuse the preview tab and a Done card's tab stays open.
-- Card order is fixed within a row; drag moves cards between columns. No search, filters, auto-retry, or card-face action buttons in this version.
+- Card order is fixed within a row: Draft, Ready, In Progress, and Review follow the board queue (newest created or imported first); **Done** shows the most recently finished card first (using OpenChamber's done time for imported sessions). Drag moves cards between columns. No manual reordering, search, filters, auto-retry, or card-face action buttons in this version.
 - Full architecture, API reference, storage schema, and contributor notes live in [AGENTS.md](AGENTS.md).
 
 ## FAQ

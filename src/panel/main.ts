@@ -23,6 +23,7 @@ import {
   PROMPT_MAX,
   REVIEW_REASON_LABELS,
   TITLE_MAX,
+  cardsForColumn,
   cleanAttachmentFilename,
   cleanAttachmentMimeType,
   isRecord,
@@ -1216,7 +1217,7 @@ function renderBoard(): void {
 
   const grid = h('div', { class: 'board', 'aria-label': 'Kanban board columns' });
   for (const column of COLUMNS) {
-    const cards = state.cards.filter((card) => card.column === column);
+    const cards = cardsForColumn(state.cards, column);
     grid.append(renderColumn(column, cards));
   }
   shell.boardHost.append(grid);

@@ -203,6 +203,21 @@ export function emptyState(): KanbanState {
   return { schemaVersion: SCHEMA_VERSION, lastUsedProject: null, cards: [] };
 }
 
+/**
+ * Cards for one board column in display order. Draft, Ready, In Progress, and
+ * Review keep the board's creation/import queue (storage order, newest first).
+ * Done shows the most recently finished card first: `doneAt` descending, which
+ * is OpenChamber's done time for imported Done sessions. Array#sort is stable,
+ * so equal `doneAt` values keep their creation/import order.
+ */
+export function cardsForColumn(cards: readonly Card[], column: Column): Card[] {
+  const matching = cards.filter((card) => card.column === column);
+  if (column === 'done') {
+    matching.sort((left, right) => (right.doneAt ?? 0) - (left.doneAt ?? 0));
+  }
+  return matching;
+}
+
 function cleanText(value: unknown, name: string, max: number): string {
   if (typeof value !== 'string') throw new KanbanError('VALIDATION', `${name} must be text.`, 400);
   const text = value.trim();
