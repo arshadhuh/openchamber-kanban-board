@@ -8,6 +8,7 @@ import {
   addCardAttachment,
   applyCardPatch,
   applyReconcileResults,
+  applySessionDeleted,
   applySessionEvent,
   applySessionSync,
   applySessionTitleSync,
@@ -212,6 +213,8 @@ export class KanbanService {
         return {
           sessions,
           titles: new Map(sessions.map((session) => [session.sessionId, session.title])),
+          existingSessionIds: new Set(sessions.map((session) => session.sessionId)),
+          complete: true,
         };
       };
     } else {
@@ -496,20 +499,31 @@ export class KanbanService {
       const result = deleteCard(draft, cardId, expectedRevision);
       return { changed: result.changed, value: structuredClone(result.card) };
     });
-    if (removed.linkedSessionId) {
-      const pending = this.pendingTitleRenames.get(removed.linkedSessionId);
-      if (pending && pending.cardId === cardId) this.pendingTitleRenames.delete(removed.linkedSessionId);
-    }
-    if (removed.attachments && removed.attachments.length > 0) {
-      await mapWithConcurrency(removed.attachments, 4, async (attachment) => {
-        try {
-          await this.attachmentStore.remove(attachment.id);
-        } catch (error) {
-          this.log(`Could not remove attachment file ${attachment.id} for deleted card ${cardId}: ${logError(error)}`);
-        }
-      });
-    }
+    await this.cleanupRemovedCards([removed], `deleted card ${cardId}`);
     return { deletedId: cardId };
+  }
+
+  private async cleanupRemovedCards(cards: readonly Card[], context: string): Promise<void> {
+    if (cards.length === 0) return;
+    for (const card of cards) {
+      if (!card.linkedSessionId) continue;
+      const pending = this.pendingTitleRenames.get(card.linkedSessionId);
+      if (pending && pending.cardId === card.id) this.pendingTitleRenames.delete(card.linkedSessionId);
+    }
+    const attachments = new Map<string, CardAttachment>();
+    for (const card of cards) {
+      for (const attachment of card.attachments ?? []) {
+        if (!attachments.has(attachment.id)) attachments.set(attachment.id, attachment);
+      }
+    }
+    if (attachments.size === 0) return;
+    await mapWithConcurrency([...attachments.values()], 4, async (attachment) => {
+      try {
+        await this.attachmentStore.remove(attachment.id);
+      } catch (error) {
+        this.log(`Could not remove attachment file ${attachment.id} for ${context}: ${logError(error)}`);
+      }
+    });
   }
 
   private launchStart(start: StartPayload): void {
@@ -581,6 +595,21 @@ export class KanbanService {
   }
 
   async handleSessionEvent(event: { type: string; sessionId: string }): Promise<{ changed: boolean; cardIds: string[] }> {
+    if (event.type === 'session-deleted') {
+      const outcome = await this.store.mutate((draft) => {
+        const before = new Map(draft.cards.map((card) => [card.id, structuredClone(card)]));
+        const applied = applySessionDeleted(draft, event.sessionId);
+        const removed = applied.removedIds
+          .map((id) => before.get(id))
+          .filter((card): card is Card => Boolean(card));
+        return { changed: applied.changed, value: { cardIds: applied.removedIds, removed } };
+      });
+      if (outcome.changed) {
+        await this.cleanupRemovedCards(outcome.value.removed, `deleted session ${event.sessionId}`);
+        this.schedulePublish();
+      }
+      return { changed: outcome.changed, cardIds: outcome.value.cardIds };
+    }
     const result = await this.store.mutate((draft) => {
       const applied = applySessionEvent(draft, event, this.now());
       return { changed: applied.changed, value: applied.cardIds };
@@ -607,6 +636,7 @@ export class KanbanService {
     }
 
     const changedIds = new Set<string>();
+    const syncStartedAt = this.now();
     let sessionSync: OpenChamberSessionSync | null = null;
     try {
       sessionSync = await this.readSessionSync();
@@ -620,14 +650,21 @@ export class KanbanService {
     }
 
     if (sessionSync !== null) {
-      const { sessions, titles } = sessionSync;
+      const { sessions, titles, existingSessionIds, complete } = sessionSync;
+      const knownSessionIds = complete ? existingSessionIds : undefined;
       const now = this.now();
       const retryRenameSessions = new Set<string>();
       const syncOutcome = await this.store.mutate((draft) => {
+        const before = new Map(draft.cards.map((card) => [card.id, structuredClone(card)]));
         const applied = applySessionSync(draft, sessions, {
           now,
           newId: () => this.newId(),
+          existingSessionIds: knownSessionIds,
+          syncStartedAt,
         });
+        const removedCards = applied.removedIds
+          .map((id) => before.get(id))
+          .filter((card): card is Card => Boolean(card));
         const titlesForCards = new Map<string, string>();
         for (const [sessionId, title] of titles) {
           const pending = this.pendingTitleRenames.get(sessionId);
@@ -649,11 +686,12 @@ export class KanbanService {
         const titleApplied = applySessionTitleSync(draft, titlesForCards, now);
         return {
           changed: applied.changed || titleApplied.changed,
-          value: { applied, titleApplied },
+          value: { applied, titleApplied, removedCards },
         };
       });
       for (const id of syncOutcome.value.applied.changedIds) changedIds.add(id);
       for (const id of syncOutcome.value.titleApplied.cardIds) changedIds.add(id);
+      await this.cleanupRemovedCards(syncOutcome.value.removedCards, 'a card removed from the board');
       for (const sessionId of retryRenameSessions) this.enqueueTitleRename(sessionId);
 
       for (const session of sessions) {

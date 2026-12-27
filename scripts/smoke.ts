@@ -123,7 +123,10 @@ type WireMark = { icon: string; tone: string; text: string } | null;
 type WireTarget = { sessionId?: string };
 type StartInput = { projectId?: string; title?: string; prompt?: string; model?: string; agent?: string };
 
-function createMockHost(token: string) {
+function createMockHost(
+  token: string,
+  onSessionStarted?: (input: StartInput, result: { sessionId: string; directory?: string | null }) => void,
+) {
   let onStart: (input: StartInput) => Promise<{ sessionId: string; directory?: string | null }> = async () => {
     throw new Error('Mock host: no start handler configured.');
   };
@@ -165,8 +168,10 @@ function createMockHost(token: string) {
       const { method, input } = payload;
       try {
         if (method === 'sessions.start') {
-          state.starts.push(input as StartInput);
-          const result = await onStart(input as StartInput);
+          const startInput = input as StartInput;
+          state.starts.push(startInput);
+          const result = await onStart(startInput);
+          onSessionStarted?.(startInput, result);
           reply(200, { result: { sessionId: result.sessionId, directory: result.directory ?? null } });
           return;
         }
@@ -324,6 +329,16 @@ function createMockOpenChamberApi() {
         const sessionId = `ses_attach_${state.sessionCounter}`;
         const directory = `C:/mock/ses_attach_${state.sessionCounter}`;
         state.createdSessions.push({ sessionId, body });
+        if (!state.sessions.some((session: any) => session.id === sessionId)) {
+          state.sessions.push({
+            id: sessionId,
+            projectID: 'proj_mock',
+            location: { directory },
+            title: typeof body?.title === 'string' ? body.title : '',
+            time: { created: Date.now(), updated: Date.now() },
+            metadata: { openchamber: {} },
+          });
+        }
         reply(200, { sessionId, directory, model: { providerID: 'p', modelID: 'm' } });
         return;
       }
@@ -673,9 +688,23 @@ async function main(): Promise<void> {
   await mkdir(badDataDir, { recursive: true });
 
   const token = `smoke_${randomUUID()}`;
-  const host = createMockHost(token);
-  const callbackUrl = await host.listen();
   const openChamberApi = createMockOpenChamberApi();
+  const host = createMockHost(token, (input, result) => {
+    if (!result.sessionId || openChamberApi.state.sessions.some((session: any) => session.id === result.sessionId)) return;
+    const directory = typeof result.directory === 'string' && result.directory
+      ? result.directory
+      : `C:/mock/${result.sessionId}`;
+    openChamberApi.state.sessions.push({
+      id: result.sessionId,
+      projectID: 'proj_mock',
+      location: { directory },
+      title: typeof input.title === 'string' ? input.title : '',
+      agent: typeof input.agent === 'string' ? input.agent : 'build',
+      time: { created: Date.now(), updated: Date.now() },
+      metadata: { openchamber: {} },
+    });
+  });
+  const callbackUrl = await host.listen();
   const openChamberPort = await openChamberApi.listen();
   const openChamberDataDir = join(baseTemp, 'openchamber');
   await mkdir(openChamberDataDir, { recursive: true });
@@ -1323,8 +1352,21 @@ async function main(): Promise<void> {
       metadata: { openchamber: { work: { state: 'open', openedAt: syncNow - 5000, openedBy: 'auto' } } },
       ...overrides,
     });
+    const upsertSidebarSession = (session: Record<string, any>) => {
+      const index = openChamberApi.state.sessions.findIndex((entry: any) => entry.id === session.id);
+      if (index >= 0) openChamberApi.state.sessions[index] = session;
+      else openChamberApi.state.sessions.push(session);
+    };
     openChamberApi.state.projects = [{ id: 'proj_sidebar', canonical: 'C:/mock/sidebar' }];
     openChamberApi.state.sessions = [
+      sidebarSession('ses_F', {
+        location: { directory: 'C:/mock/ses_F' },
+        title: 'Restart needs input',
+      }),
+      sidebarSession('ses_I', {
+        location: { directory: 'C:/mock/ses_I' },
+        title: 'Restart in progress',
+      }),
       sidebarSession('ses_sync_busy', {
         title: 'Sidebar busy',
         model: { providerID: 'p', id: 'model-x', variant: 'max' },
@@ -1440,7 +1482,7 @@ async function main(): Promise<void> {
     // Marking a board-created Review card's session done in the sidebar moves that card to Done.
     const cardFBeforeSidebarDone = await freshCard(cardF.id);
     assert.equal(cardFBeforeSidebarDone.column, 'review');
-    openChamberApi.state.sessions.push(sidebarSession('ses_F', {
+    upsertSidebarSession(sidebarSession('ses_F', {
       location: { directory: 'C:/mock/ses_F' },
       title: 'AI renamed F',
       metadata: { openchamber: { work: { state: 'done', doneAt: syncNow + 4000 } } },
@@ -1455,7 +1497,7 @@ async function main(): Promise<void> {
     assert.equal(openChamberApi.state.metadataCalls.length, metadataCallsBeforeSync);
 
     // Card title edits rename the linked OpenChamber session and survive sync.
-    openChamberApi.state.sessions.push(sidebarSession('ses_I', {
+    upsertSidebarSession(sidebarSession('ses_I', {
       location: { directory: 'C:/mock/ses_I' },
       title: 'Restart in progress',
       metadata: { openchamber: { work: { state: 'open', openedAt: syncNow, openedBy: 'auto' } } },
@@ -1509,6 +1551,59 @@ async function main(): Promise<void> {
     reply = await request(service, token, 'POST', '/reconcile');
     assert.equal(reply.status, 200, reply.text);
     assert.equal((await freshCard(cardI.id)).revision, settledRevisionI, 'Matching remote and card titles are stable');
+
+    // Deleting a session in OpenChamber removes its linked card from the board.
+    host.setStart(async (input) => {
+      if (input.title === 'Deletion event card') return { sessionId: 'ses_delete_event', directory: 'C:/mock/ses_delete_event' };
+      if (input.title === 'Deletion sync card') return { sessionId: 'ses_delete_sync', directory: 'C:/mock/ses_delete_sync' };
+      throw hostError(`Unexpected start for ${input.title}`);
+    });
+    reply = await create({ title: 'Deletion event card', prompt: 'Delete with event', project: { id: 'path_demo', label: 'Demo' } });
+    const cardDeleteEvent = reply.json.card;
+    await transition(cardDeleteEvent.id, 'ready', 1);
+    reply = await request(service, token, 'POST', `/cards/${cardDeleteEvent.id}/start`, { expectedRevision: 2 });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('deletion event card linked', async () =>
+      (await freshCard(cardDeleteEvent.id))?.linkedSessionId === 'ses_delete_event');
+    await event('question-asked', 'ses_delete_event');
+    await waitFor('deletion event card marked', () => host.state.marks.get('ses_delete_event')?.text === 'Needs input');
+    openChamberApi.state.sessions = openChamberApi.state.sessions.filter((session: any) => session.id !== 'ses_delete_event');
+    reply = await event('session-deleted', 'ses_delete_event');
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.ok, true);
+    await waitFor('session-deleted event removes the linked card', async () =>
+      (await freshCard(cardDeleteEvent.id)) === undefined);
+    await waitFor('session-deleted event clears the sidebar mark', () => !host.state.marks.has('ses_delete_event'));
+
+    // A deleted session missing from the local API list also removes its card
+    // on the next reconcile, even after the card was moved to Done.
+    reply = await create({ title: 'Deletion sync card', prompt: 'Delete on reconcile', project: { id: 'path_demo', label: 'Demo' } });
+    const cardDeleteSync = reply.json.card;
+    await transition(cardDeleteSync.id, 'ready', 1);
+    reply = await request(service, token, 'POST', `/cards/${cardDeleteSync.id}/start`, { expectedRevision: 2 });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('deletion sync card linked', async () =>
+      (await freshCard(cardDeleteSync.id))?.linkedSessionId === 'ses_delete_sync');
+    upsertSidebarSession(sidebarSession('ses_delete_sync', {
+      location: { directory: 'C:/mock/ses_delete_sync' },
+      title: 'Deletion sync session',
+      metadata: { openchamber: { work: { state: 'open', openedAt: syncNow, openedBy: 'auto' } } },
+    }));
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('deletion sync card moved to Review Finished', async () => {
+      const card = await freshCard(cardDeleteSync.id);
+      return card?.column === 'review' && card.reviewReason === 'finished';
+    });
+    const deleteSyncReview = await freshCard(cardDeleteSync.id);
+    reply = await transition(cardDeleteSync.id, 'done', deleteSyncReview.revision);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal((await freshCard(cardDeleteSync.id)).column, 'done');
+    openChamberApi.state.sessions = openChamberApi.state.sessions.filter((session) => session.id !== 'ses_delete_sync');
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('reconcile removes the card whose session no longer exists', async () =>
+      (await freshCard(cardDeleteSync.id)) === undefined);
 
     console.log('12. Dictation transcription through OpenChamber local WebSocket');
     const dictationAudio = new Uint8Array(16_000);
@@ -1749,6 +1844,31 @@ async function main(): Promise<void> {
     for (const id of attachmentIds) {
       assert.equal((await request(service, token, 'GET', `/attachments/${id}/content`)).status, 404);
     }
+    assert.deepEqual(await readdir(join(dataDir, 'attachments')), []);
+
+    // Deleting the linked session removes the card and its attachment files.
+    reply = await create({ title: 'Deleted session attachment card', prompt: 'Attached to a deleted session', project: { id: 'path_demo', label: 'Demo' } });
+    assert.equal(reply.status, 201, reply.text);
+    const deletedSessionCard = reply.json.card;
+    attachmentResponse = await uploadRaw(deletedSessionCard.id, 'deleted.png', 'image/png', pngBytes, deletedSessionCard.revision);
+    attachmentReply = await attachmentResponse.json();
+    assert.equal(attachmentResponse.status, 201, JSON.stringify(attachmentReply));
+    const deletedSessionAttachmentId = attachmentReply.attachment.id;
+    reply = await transition(deletedSessionCard.id, 'ready', attachmentReply.card.revision);
+    assert.equal(reply.status, 200, reply.text);
+    const createdBeforeDeletedSession = openChamberApi.state.createdSessions.length;
+    reply = await request(service, token, 'POST', `/cards/${deletedSessionCard.id}/start`, { expectedRevision: reply.json.card.revision });
+    assert.equal(reply.status, 202, reply.text);
+    await waitFor('attachment card for deleted session linked', async () =>
+      (await freshCard(deletedSessionCard.id))?.linkedSessionId !== null);
+    const deletedSessionId = (await freshCard(deletedSessionCard.id)).linkedSessionId;
+    assert.equal(openChamberApi.state.createdSessions.length, createdBeforeDeletedSession + 1);
+    reply = await event('session-deleted', deletedSessionId);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.json.ok, true);
+    await waitFor('session deletion removes the attachment card', async () =>
+      (await freshCard(deletedSessionCard.id)) === undefined);
+    assert.equal((await request(service, token, 'GET', `/attachments/${deletedSessionAttachmentId}/content`)).status, 404);
     assert.deepEqual(await readdir(join(dataDir, 'attachments')), []);
 
     console.log('14. Add project through OpenChamber local API');

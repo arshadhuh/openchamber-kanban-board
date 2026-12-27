@@ -63,7 +63,8 @@
           "turn-finished",
           "turn-failed",
           "permission-asked",
-          "question-asked"
+          "question-asked",
+          "session-deleted"
         ]
       },
       "marks": true

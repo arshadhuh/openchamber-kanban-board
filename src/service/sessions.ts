@@ -9,6 +9,7 @@ import {
   MODEL_PROVIDER_MAX,
   PROJECT_ID_MAX,
   PROJECT_LABEL_MAX,
+  SESSION_ID_MAX,
   VARIANT_MAX,
   isRecord,
   type ProjectScope,
@@ -273,7 +274,11 @@ async function fetchJson(
   }
 }
 
-async function fetchAllSessionItems(port: number, fetchImpl: typeof fetch, timeoutMs: number): Promise<unknown[]> {
+async function fetchAllSessionItems(
+  port: number,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<{ items: unknown[]; complete: boolean }> {
   const items: unknown[] = [];
   const seenCursors = new Set<string>();
   let cursor: string | null = null;
@@ -292,17 +297,41 @@ async function fetchAllSessionItems(port: number, fetchImpl: typeof fetch, timeo
       throw new Error('OpenChamber session list has an unknown shape.');
     }
     items.push(...rows);
-    if (rows.length === 0 || !nextCursor || seenCursors.has(nextCursor)) break;
+    if (rows.length === 0 || !nextCursor) return { items, complete: true };
+    if (seenCursors.has(nextCursor)) return { items, complete: false };
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
-  return items;
+  return { items, complete: false };
 }
 
 export type OpenChamberSessionSync = {
   sessions: SyncedSession[];
   titles: Map<string, string>;
+  /**
+   * Every valid session id the local API returned, including chats, archived,
+   * untracked, and child sessions. Used to tell a deleted linked session apart
+   * from one that is simply outside In work / Done.
+   */
+  existingSessionIds: Set<string>;
+  /** False when pagination stopped before the local API's last page. */
+  complete: boolean;
 };
+
+/**
+ * Collects every valid session id OpenChamber returns so sync can tell a
+ * deleted linked session apart from one that is outside In work/done.
+ */
+export function mapOpenChamberSessionIds(items: readonly unknown[]): Set<string> {
+  const ids = new Set<string>();
+  for (const raw of items) {
+    if (!isRecord(raw)) continue;
+    const sessionId = asTrimmedString(raw.id);
+    if (!sessionId || sessionId.length > SESSION_ID_MAX) continue;
+    ids.add(sessionId);
+  }
+  return ids;
+}
 
 /**
  * Collects every top-level session title OpenChamber returns, including chats,
@@ -340,13 +369,15 @@ export async function readOpenChamberSessionSync(
   }
   const dataDir = options.dataDir ?? dirname(settingsPath);
   const config = parseSyncSettingsRecord(settingsText, dataDir);
-  const [items, projectRows] = await Promise.all([
+  const [{ items, complete }, projectRows] = await Promise.all([
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
     fetchJson(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null),
   ]);
   return {
     sessions: mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config),
     titles: mapOpenChamberSessionTitles(items),
+    existingSessionIds: mapOpenChamberSessionIds(items),
+    complete,
   };
 }
 

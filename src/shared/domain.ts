@@ -858,6 +858,28 @@ export type SessionEventInput = {
   sessionId: string;
 };
 
+/**
+ * Removes every card linked to a session OpenChamber deleted. Board-created and
+ * auto-imported cards are both removed, including Done cards, because the
+ * session they point at no longer exists.
+ */
+export function applySessionDeleted(
+  state: KanbanState,
+  sessionId: string,
+): { changed: boolean; removedIds: string[] } {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!id) return { changed: false, removedIds: [] };
+  const removedIds: string[] = [];
+  const kept: Card[] = [];
+  for (const card of state.cards) {
+    if (card.linkedSessionId === id) removedIds.push(card.id);
+    else kept.push(card);
+  }
+  if (removedIds.length === 0) return { changed: false, removedIds: [] };
+  state.cards = kept;
+  return { changed: true, removedIds };
+}
+
 export function applySessionEvent(
   state: KanbanState,
   event: SessionEventInput,
@@ -1004,6 +1026,23 @@ function safeCleanAgent(value: unknown): string | null {
   }
 }
 
+export type SessionSyncContext = {
+  now: number;
+  newId: () => string;
+  /**
+   * Every session id that still exists in OpenChamber, including chats,
+   * archived, untracked, and child sessions. When provided, any linked card
+   * whose session is absent is removed, including board-created and Done cards.
+   */
+  existingSessionIds?: ReadonlySet<string>;
+  /**
+   * When the session list fetch started. Cards linked at or after this time are
+   * left alone when absent so a start finishing during the fetch is not
+   * mistaken for a deleted session.
+   */
+  syncStartedAt?: number;
+};
+
 /**
  * Mirrors OpenChamber's sidebar session state onto the board:
  * - In work (`open`) sessions become cards in Review (reconciliation then moves
@@ -1012,11 +1051,13 @@ function safeCleanAgent(value: unknown): string | null {
  * - Existing linked cards follow the same state (Done cards move back to
  *   Review if their session re-enters In work).
  * - Auto-imported cards whose session is no longer in In work or done are removed.
+ * - When `existingSessionIds` is provided, linked cards whose session no longer
+ *   exists at all are removed as well (board-created and imported alike).
  */
 export function applySessionSync(
   state: KanbanState,
   sessions: readonly SyncedSession[],
-  ctx: { now: number; newId: () => string },
+  ctx: SessionSyncContext,
 ): SessionSyncResult {
   const sessionsById = new Map<string, SyncedSession>();
   for (const session of sessions) {
@@ -1028,10 +1069,24 @@ export function applySessionSync(
   const changedIds = new Set<string>();
   const removedIds: string[] = [];
   const createdIds: string[] = [];
+  const existingSessionIds = ctx.existingSessionIds;
+  const recentlyLinked = (card: Card): boolean =>
+    ctx.syncStartedAt !== undefined
+    && card.linkedAt !== null
+    && card.linkedAt >= ctx.syncStartedAt;
 
   const keptCards: Card[] = [];
   for (const card of state.cards) {
     if (card.imported && (card.linkedSessionId === null || !targetIds.has(card.linkedSessionId))) {
+      removedIds.push(card.id);
+      continue;
+    }
+    if (
+      existingSessionIds
+      && card.linkedSessionId !== null
+      && !existingSessionIds.has(card.linkedSessionId)
+      && !recentlyLinked(card)
+    ) {
       removedIds.push(card.id);
       continue;
     }

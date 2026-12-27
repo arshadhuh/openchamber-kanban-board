@@ -31,7 +31,7 @@ This is the feature that let me drop the sidebar. The board is not a separate to
 
 | Direction | What happens | Why it helps |
 | --- | --- | --- |
-| **OpenChamber → Board** | Sessions in **In work** appear automatically: busy → **In Progress**, waiting → **Review · Needs input**, idle → **Review · Finished**. Sessions marked done → **Done**. Session renames — manual or **Rename with AI** — update the linked card title. Reopening a done session moves its card back; archiving or deleting an auto-imported session removes its card. | Every active and finished session across all projects lands in one place. You never lose track of work you started elsewhere. |
+| **OpenChamber → Board** | Sessions in **In work** appear automatically: busy → **In Progress**, waiting → **Review · Needs input**, idle → **Review · Finished**. Sessions marked done → **Done**. Session renames — manual or **Rename with AI** — update the linked card title. Reopening a done session moves its card back; archiving an auto-imported session removes its card; deleting a session removes its linked card from the board (including board-created and Done cards). | Every active and finished session across all projects lands in one place. You never lose track of work you started elsewhere. |
 | **Board → OpenChamber** | Dragging **Ready → In Progress** starts a session. Dragging **Review → Done** marks the session done in OpenChamber's In work list and closes its session tab when the local host patch is installed. Editing a linked card's title renames its session. A **Needs input** card marks the session in the sidebar. Live turn events move cards between In Progress and Review. | You steer work from the board while OpenChamber stays in sync. The sidebar becomes optional. |
 
 **What it means day to day:** start a session in OpenChamber and it shows up on the board. Start from a card and it becomes a real session. Mark a card Done and it leaves OpenChamber's In work list. One workflow, no duplicate tracking.
@@ -114,6 +114,10 @@ Yes. Every card carries its own project chip (**Chats** or any added project). C
 ### Does moving a card to Done delete my session?
 
 No. Done marks the linked session as done in OpenChamber's In work list and closes its session tab when the local host patch is installed. Deleting a card never deletes the session either.
+
+### What happens if I delete a session in OpenChamber?
+
+Its linked card is removed from the board automatically — whether it was auto-imported or created on the board, and even if it was in Review or Done. Attachment files for that card are cleaned up too.
 
 ### Does two-way sync change my prompts or transcripts?
 

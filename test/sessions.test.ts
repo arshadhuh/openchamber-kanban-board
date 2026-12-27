@@ -12,6 +12,7 @@ import {
   type SyncedSession,
 } from '../src/shared/domain.ts';
 import {
+  mapOpenChamberSessionIds,
   mapOpenChamberSessionTitles,
   mapOpenChamberSessions,
   parseOpenChamberSyncConfig,
@@ -151,6 +152,20 @@ describe('OpenChamber session mapping', () => {
     expect(titles.has('')).toBe(false);
     expect(titles.size).toBe(4);
   });
+
+  test('collects every returned session id for deletion detection, including skipped sessions', () => {
+    const ids = mapOpenChamberSessionIds([
+      rawSession({ id: 'ses_open', metadata: { openchamber: { work: { state: 'open' } } } }),
+      rawSession({ id: 'ses_archived', time: { created: 1, updated: 2, archived: 3 } }),
+      rawSession({ id: 'ses_chat', location: { directory: 'C:/oc/chats/day/session-x' } }),
+      rawSession({ id: 'ses_child', parentID: 'ses_open' }),
+      rawSession({ id: 'ses_none', metadata: { openchamber: {} } }),
+      rawSession({ id: '   ' }),
+      rawSession({ id: 'x'.repeat(300) }),
+      null,
+    ]);
+    expect([...ids].sort()).toEqual(['ses_archived', 'ses_chat', 'ses_child', 'ses_none', 'ses_open']);
+  });
 });
 
 describe('OpenChamber session reader', () => {
@@ -170,6 +185,7 @@ describe('OpenChamber session reader', () => {
             data: [
               rawSession({ id: 'ses_two', title: 'Two title', metadata: { openchamber: { work: { state: 'done', doneAt: 5 } } } }),
               rawSession({ id: 'ses_none', title: 'None title', metadata: { openchamber: {} } }),
+              rawSession({ id: 'ses_child', title: 'Child title', parentID: 'ses_one' }),
             ],
             cursor: {},
           }));
@@ -204,6 +220,8 @@ describe('OpenChamber session reader', () => {
       expect(sync.titles.get('ses_one')).toBe('One title');
       expect(sync.titles.get('ses_two')).toBe('Two title');
       expect(sync.titles.get('ses_none')).toBe('None title');
+      expect([...sync.existingSessionIds].sort()).toEqual(['ses_child', 'ses_none', 'ses_one', 'ses_two']);
+      expect(sync.complete).toBe(true);
       expect(requests.some((url) => url.includes('limit=200'))).toBe(true);
       expect(requests.some((url) => url.includes('cursor=next-1'))).toBe(true);
       expect(requests).toContain('/api/project');
@@ -372,10 +390,72 @@ describe('applySessionSync', () => {
     expect(card.revision).toBe(4);
     expect(card.project).toEqual({ id: 'openchamber:chats', label: 'Chats' });
 
-    // If the session later disappears from the sync list, the board card stays.
-    const absent = applySessionSync(state, [], { now: 2000, newId: () => 'unused' });
-    expect(absent.changed).toBe(false);
+    // If the session is outside In work/done but still exists (for example
+    // archived or untracked), the board card stays.
+    const absentFromSidebar = applySessionSync(state, [], {
+      now: 2000,
+      newId: () => 'unused',
+      existingSessionIds: new Set(['ses_board']),
+    });
+    expect(absentFromSidebar.changed).toBe(false);
     expect(state.cards.length).toBe(1);
+
+    // If the session no longer exists at all, the linked board card is removed,
+    // even though it was created on the board and is in Done.
+    const deleted = applySessionSync(state, [], {
+      now: 2500,
+      newId: () => 'unused',
+      existingSessionIds: new Set(),
+    });
+    expect(deleted.changed).toBe(true);
+    expect(deleted.removedIds).toEqual(['card_board']);
+    expect(state.cards.length).toBe(0);
+  });
+
+  test('removes cards only when their linked session is absent from a complete session list', () => {
+    const state = emptyState();
+    state.cards.push({
+      id: 'card_deleted',
+      title: 'Deleted session card',
+      prompt: 'Delete with the session',
+      column: 'done',
+      project: { id: 'path_sidebar', label: 'Sidebar' },
+      model: null,
+      variant: null,
+      agent: null,
+      linkedSessionId: 'ses_deleted',
+      linkedDirectory: 'C:/mock/sidebar',
+      linkedAt: 100,
+      reviewReason: null,
+      startAttempt: null,
+      createdAt: 100,
+      updatedAt: 100,
+      startedAt: 100,
+      doneAt: 200,
+      revision: 2,
+    });
+
+    // A start that linked after the session list fetch began is kept until the
+    // next sync, so a race with session creation cannot delete a new card.
+    const racing = applySessionSync(state, [], {
+      now: 1000,
+      newId: () => 'unused',
+      existingSessionIds: new Set(),
+      syncStartedAt: 100,
+    });
+    expect(racing.changed).toBe(false);
+    expect(state.cards.length).toBe(1);
+
+    // The same absence from a fetch that began after linking removes the card.
+    const deleted = applySessionSync(state, [], {
+      now: 2000,
+      newId: () => 'unused',
+      existingSessionIds: new Set(),
+      syncStartedAt: 101,
+    });
+    expect(deleted.changed).toBe(true);
+    expect(deleted.removedIds).toEqual(['card_deleted']);
+    expect(state.cards.length).toBe(0);
   });
 
   test('does not import unnamed sessions as empty titles', () => {

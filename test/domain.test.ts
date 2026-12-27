@@ -14,6 +14,7 @@ import {
   addCardAttachment,
   applyCardPatch,
   applyReconcileResults,
+  applySessionDeleted,
   applySessionEvent,
   applySessionTitleSync,
   applyTransition,
@@ -733,6 +734,26 @@ describe('Session events, review reasons, and marks', () => {
     expect(computeDesiredMarkSessions(state.cards)).toEqual([]);
   });
 
+  test('session deletion removes every linked card, including board-created and Done cards', () => {
+    const linked = makeLinked('card_linked', 'ses_deleted');
+    const state = linked.state;
+    const done = makeReview('card_done', 'finished', 'ses_deleted');
+    state.cards.push(...done.state.cards);
+    applyTransition(state, 'card_done', 'done', state.cards[1]!.revision, NOW + 20);
+    const other = makeLinked('card_other', 'ses_other');
+    state.cards.push(...other.state.cards);
+    const draft = makeDraft('card_draft');
+    state.cards.push(...draft.state.cards);
+
+    const result = applySessionDeleted(state, 'ses_deleted');
+    expect(result.changed).toBe(true);
+    expect(result.removedIds).toEqual(['card_linked', 'card_done']);
+    expect(state.cards.map((card) => card.id)).toEqual(['card_other', 'card_draft']);
+
+    expect(applySessionDeleted(state, 'ses_deleted')).toEqual({ changed: false, removedIds: [] });
+    expect(applySessionDeleted(state, 'ses_unknown')).toEqual({ changed: false, removedIds: [] });
+  });
+
   test('multiple cards on one session are all updated by events and share one desired mark', () => {
     const a = makeLinked('card_a', 'ses_shared');
     const b = makeLinked('card_b', 'ses_shared');
@@ -1033,7 +1054,7 @@ describe('Manifest', () => {
     expect(manifest.contributes.service).toEqual({ entry: 'service/main.js', runtime: 'host', keepRunning: true });
     expect(manifest.contributes.sessionControl).toEqual({});
     expect(manifest.contributes.sessionEvents).toEqual({
-      events: ['turn-started', 'turn-finished', 'turn-failed', 'permission-asked', 'question-asked'],
+      events: ['turn-started', 'turn-finished', 'turn-failed', 'permission-asked', 'question-asked', 'session-deleted'],
     });
     expect(manifest.contributes.marks).toBe(true);
     expect(manifest.contributes.attach).toBeUndefined();
