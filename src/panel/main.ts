@@ -2724,7 +2724,6 @@ function openEditorOverlay(): void {
     h(
       'div',
       { class: 'field project-field' },
-      h('span', { class: 'micro project-label', text: 'Project' }),
       h('div', { class: 'project-picker-row' }, projectTriggerBtn, projectAddBtn),
       makeError('project'),
       projectAddError,
