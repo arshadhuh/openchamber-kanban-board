@@ -16,12 +16,14 @@
 //    closes the tab (switching away first when it is the active tab).
 //
 // Because OpenChamber serves hashed JS with an immutable cache header, every
-// JS file whose contents change is published under a new `-kb.js` filename and
-// every reference to it is rewritten (transitively), while the no-cache HTML
-// entry files are updated in place.
+// JS file whose contents change is published under a new `-kb-<tag>.js`
+// filename (tagged with a hash of this script, so changing the patch changes
+// the filename) and every reference to it is rewritten (transitively), while
+// the no-cache HTML entry files are updated in place.
 //
 // Usage (from the repo root): bun scripts/patch-openchamber-newtab.ts
 // After an OpenChamber update, run it again to re-apply.
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -35,6 +37,8 @@ const webDist = process.argv[2] || path.join(
   'Programs', '@openchamberelectron', 'resources', 'web-dist',
 );
 const assetsDir = path.join(webDist, 'assets');
+const patchTag = createHash('sha256').update(fs.readFileSync(import.meta.filename)).digest('base64url').slice(0, 8);
+const patchedNameOf = (oldName: string) => `${oldName.slice(0, -3)}-kb-${patchTag}.js`;
 
 const oldChunk = 'workspace-C4oAqidg.js';
 const importNeedle = 'yp as de}from"./useProjectsStore-Bzj04sjB.js";';
@@ -151,8 +155,8 @@ const findFile = new Map<string, string>(jsFiles.map((file) => [basenameOf(file)
 
 // 1. Build the transitive rename map. Any JS file whose text must change gets a new filename.
 const mapping = new Map<string, string>([
-  [oldChunk, 'workspace-C4oAqidg-kb.js'],
-  [oldPluginChunk, 'PluginPane-BX1wjABU-kb.js'],
+  [oldChunk, patchedNameOf(oldChunk)],
+  [oldPluginChunk, patchedNameOf(oldPluginChunk)],
 ]);
 const usedNames = new Set<string>(mapping.values());
 for (;;) {
@@ -170,9 +174,9 @@ for (;;) {
     }
     if (!needsChange) continue;
     const stem = name.slice(0, -3);
-    let next = `${stem}-kb.js`;
+    let next = `${stem}-kb-${patchTag}.js`;
     let suffix = 1;
-    while (usedNames.has(next) || baseNames.has(next)) next = `${stem}-kb${++suffix}.js`;
+    while (usedNames.has(next) || baseNames.has(next)) next = `${stem}-kb-${patchTag}-${++suffix}.js`;
     mapping.set(name, next);
     usedNames.add(next);
     added += 1;
