@@ -1245,6 +1245,11 @@ function renderBoard(): void {
     return;
   }
 
+  if (state.cards.length === 0) {
+    shell.boardHost.append(renderEmptyFlow());
+    return;
+  }
+
   const grid = h('div', { class: 'board', 'aria-label': 'Kanban board columns' });
   for (const column of COLUMNS) {
     const cards = cardsForColumn(state.cards, column);
@@ -1252,6 +1257,41 @@ function renderBoard(): void {
   }
   shell.boardHost.append(grid);
   updateAllLaneScrollFades();
+}
+
+function renderEmptyFlow(): HTMLElement {
+  const flowline = h('ol', { class: 'flowline', 'aria-hidden': 'true' });
+  for (const column of COLUMNS) {
+    flowline.append(
+      h(
+        'li',
+        { class: 'flow-step', 'data-stage': column },
+        h('span', { class: 'flow-stage' }, icon(COLUMN_STAGE_ICONS[column], 12)),
+        h('span', { class: 'flow-label', text: COLUMN_LABELS[column] }),
+      ),
+    );
+  }
+  return h(
+    'section',
+    { class: 'board-empty', 'aria-label': 'Get started' },
+    h(
+      'div',
+      { class: 'empty-flow' },
+      flowline,
+      h('h2', { class: 'empty-flow-title', text: 'From prompt to done.' }),
+      h('p', {
+        class: 'empty-flow-copy',
+        text: 'Write a card, move it to Ready, then drag it to In Progress to start a session. Replies and results come back to Review.',
+      }),
+      newCardButton('btn btn-primary', true),
+      h(
+        'p',
+        { class: 'empty-flow-note' },
+        icon('refresh', 11),
+        h('span', { text: 'Sessions in OpenChamber sync here automatically.' }),
+      ),
+    ),
+  );
 }
 
 function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {

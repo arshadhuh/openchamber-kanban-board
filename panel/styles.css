@@ -431,6 +431,147 @@ body.is-card-dragging * {
   max-width: 220px;
 }
 
+/* Empty board — Flowline (replaces all five lanes while there are no cards) */
+
+.board-empty {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  padding: 24px 16px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--kb-fg) 17%, transparent) transparent;
+}
+
+.empty-flow {
+  margin: auto;
+  width: 100%;
+  max-width: 320px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.flowline {
+  position: relative;
+  display: flex;
+  width: 100%;
+  max-width: 312px;
+  margin: 0 0 22px;
+  padding: 0;
+  list-style: none;
+}
+
+.flowline::before {
+  content: '';
+  position: absolute;
+  top: 10px;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  background: linear-gradient(to right, var(--kb-border), color-mix(in srgb, var(--kb-border) 55%, var(--kb-bg)));
+}
+
+.flow-step {
+  --flow-tone: var(--kb-muted);
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.flow-step[data-stage='ready'] {
+  --flow-tone: var(--kb-info);
+}
+
+.flow-step[data-stage='in-progress'] {
+  --flow-tone: var(--kb-primary);
+}
+
+.flow-step[data-stage='review'] {
+  --flow-tone: var(--kb-warning);
+}
+
+.flow-step[data-stage='done'] {
+  --flow-tone: var(--kb-success);
+}
+
+.flow-stage {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: calc(var(--kb-radius) - 3px);
+  background: color-mix(in srgb, var(--flow-tone) 13%, var(--kb-bg));
+  color: color-mix(in srgb, var(--flow-tone) 72%, var(--kb-fg));
+}
+
+.flow-label {
+  color: var(--kb-muted);
+  font-size: 0.625rem;
+  font-weight: 550;
+  line-height: 1.2;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+.empty-flow-title {
+  margin: 0;
+  color: var(--kb-fg);
+  font-size: 1.1875rem;
+  font-weight: 680;
+  line-height: 1.2;
+  letter-spacing: -0.014em;
+  text-wrap: balance;
+}
+
+.empty-flow-copy {
+  margin: 9px 0 18px;
+  max-width: 296px;
+  color: var(--kb-muted);
+  font-size: 0.78125rem;
+  line-height: 1.55;
+  text-wrap: pretty;
+}
+
+.empty-flow-note {
+  margin: 18px 0 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  color: color-mix(in srgb, var(--kb-muted) 82%, var(--kb-bg));
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.empty-flow-note .icon {
+  opacity: 0.85;
+  margin-top: -1px;
+}
+
+@media (max-width: 340px) {
+  .board-empty {
+    padding: 20px 12px;
+  }
+}
+
+@media (max-width: 280px) {
+  .flow-label {
+    font-size: 0.5625rem;
+    letter-spacing: 0;
+  }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Cards                                                                     */
 /* ------------------------------------------------------------------------- */
