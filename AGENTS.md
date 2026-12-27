@@ -46,6 +46,8 @@ Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-bo
 - `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `titles.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`, `project-picker.test.ts`, `picker-http.test.ts`, `panel-sandbox.test.ts`.
 - `scripts/` — `build.ts` (guest bundle builds), `smoke.ts` (end-to-end loopback service smoke test with mock host/local API, sections 1–14), `patch-openchamber-newtab.ts` (local patch for an installed OpenChamber 2.12.1: pins extension-opened sessions into new header tabs and handles the panel's request to close a session tab when its card moves to Done; publishes changed chunks under content-versioned `-kb-<tag>.js` names so immutable caches cannot keep an older patch; re-run after OpenChamber updates; backups/manifest stay in ignored `.scratch/openchamber-patch/`).
 - `docs/screenshots/` — README screenshots generated from the current built panel in the mock harness.
+- `.opencode/` — committed Impeccable design skill for OpenCode (`skills/impeccable/`, `commands/impeccable.md`), installed with `npx impeccable install --providers=opencode --scope=project`; gives the `/impeccable` command.
+- `PRODUCT.md` — product truth captured by `/impeccable init`; every Impeccable command reads it. `.impeccable/config.json` — shared Impeccable settings (`buildPath: "code"`); runtime files under `.impeccable/` are ignored via `.gitignore`.
 - `AGENTS.md` — this file. `README.md` — user-facing page. `.github/workflows/check.yml` — CI typecheck, unit tests, package check, smoke.
 
 ## Commands
@@ -58,6 +60,8 @@ bun run build         # bundles panel/main.js and service/main.js (ask permissio
 bun run check         # openchamber-guest-check
 bun run smoke         # built service on loopback with a mock OpenChamber host
 bun run verify        # typecheck, tests, build, check, smoke (includes build)
+npx impeccable detect panel/index.html panel/styles.css   # Impeccable slop/accessibility scan (no hook on OpenCode)
+npx impeccable update # refresh the committed .opencode skill after updating Impeccable
 ```
 
 The repository does not commit a browser harness. On the author's machine an ignored `.scratch/ui-harness/` folder provides focused browser tests and screenshot generation. When present, run from that directory:
@@ -70,6 +74,12 @@ bun run attachments-test.mjs
 bun run dictation-test.mjs
 bun run docs-shots.mjs   # regenerate docs/screenshots from the built panel (if present)
 ```
+
+## Design tooling (Impeccable)
+
+- The project uses [Impeccable](https://github.com/pbakaus/impeccable) (`.opencode/`), `PRODUCT.md`, and `.impeccable/config.json`. In OpenCode, run `/impeccable <command> <target>` (for example `/impeccable critique the board panel`, `/impeccable audit the card modal`, `/impeccable polish the card modal`, `/impeccable document` to capture `DESIGN.md`).
+- OpenCode has no automatic Impeccable design hook, so after panel UI changes run `npx impeccable detect panel/index.html panel/styles.css` (or `/impeccable audit <target>`) once before finishing. Point the detector at HTML/CSS/TS; `src/panel/main.ts` gets pattern rules only, rendered checks need a URL.
+- `PRODUCT.md` is the durable product truth (users, purpose, positioning, constraints, voice); keep it current when user-facing behavior, constraints, or brand commitments change. `DESIGN.md` has not been generated yet — run `/impeccable document` before a large visual change so tokens, components, and layout rules are recorded.
 
 ## Core domain rules
 
