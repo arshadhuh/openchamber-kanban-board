@@ -1310,10 +1310,21 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
   body.addEventListener('scroll', () => updateLaneScrollFade(body), { passive: true });
   if (cards.length === 0) {
     if (column === 'draft') {
-      body.append(h('div', { class: 'column-empty' }, newCardButton('btn btn-sm btn-primary', true)));
+      body.append(
+        h(
+          'div',
+          { class: 'drop-rail drop-rail-draft' },
+          newCardButton('btn btn-sm btn-primary', true),
+          h('span', { class: 'drop-rail-hint', text: 'or drop a card here' }),
+        ),
+      );
+    } else {
+      body.append(h('div', { class: 'drop-rail', text: 'Drop a card here' }));
     }
   } else {
-    for (const card of cards) body.append(renderCard(card));
+    const solo = cards.length === 1;
+    if (solo) body.classList.add('is-solo');
+    for (const card of cards) body.append(renderCard(card, solo));
   }
   const headerChildren: Array<Node | null> = [
     h('span', { class: 'column-stage', 'aria-hidden': 'true' }, icon(COLUMN_STAGE_ICONS[column], 12)),
@@ -1417,7 +1428,7 @@ function renderProjectChip(card: KanbanCard, disabled: boolean): HTMLElement {
   return button;
 }
 
-function renderCard(card: KanbanCard): HTMLElement {
+function renderCard(card: KanbanCard, wide = false): HTMLElement {
   const busy = isCardPending(card.id) || Boolean(board.storageError);
   const attempt = card.startAttempt;
 
@@ -1577,7 +1588,7 @@ function renderCard(card: KanbanCard): HTMLElement {
   return h(
     'article',
     {
-      class: `card${alertClass}${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
+      class: `card${wide ? ' is-wide' : ''}${alertClass}${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
       'data-card-id': card.id,
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,

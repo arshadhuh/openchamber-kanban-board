@@ -405,30 +405,36 @@ body.is-card-dragging * {
   user-select: none !important;
 }
 
-.column-body:has(> .column-empty) {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  overflow-x: hidden;
+/* Sparse lanes: a lone card fills the lane; empty lanes show a slim drop slot */
+
+.column-body.is-solo > .card {
+  flex: 1 1 100%;
+  width: 100%;
+  max-width: 560px;
 }
 
-.column-empty {
-  margin: 0;
-  padding: 6px 0 8px;
+.drop-rail {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: center;
   gap: 9px;
-  text-align: left;
-  color: var(--kb-muted);
-  font-size: 0.75rem;
-  line-height: 1.5;
+  min-height: 26px;
+  padding: 0 10px;
+  border: 1px dashed color-mix(in srgb, var(--kb-fg) 15%, transparent);
+  border-radius: calc(var(--kb-radius) - 2px);
+  color: color-mix(in srgb, var(--kb-muted) 86%, transparent);
+  font-size: 0.65625rem;
+  font-weight: 550;
+  line-height: 1.2;
+  letter-spacing: 0.012em;
+  white-space: nowrap;
 }
 
-.column-empty p {
-  margin: 0;
-  max-width: 220px;
+.drop-rail-draft {
+  min-height: 36px;
+  padding: 4px 10px;
 }
 
 /* Empty board — Flowline (replaces all five lanes while there are no cards) */
@@ -592,6 +598,10 @@ body.is-card-dragging * {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.16);
   user-select: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, background-color 0.15s ease;
+}
+
+.card.is-wide {
+  padding: 11px 13px 10px;
 }
 
 .card:hover {
@@ -904,6 +914,14 @@ button.chip.chip-invalid:hover:not(:disabled) {
   align-items: baseline;
   gap: 7px;
   min-width: 0;
+}
+
+@media (min-width: 400px) {
+  .card.is-wide .card-meta {
+    display: grid;
+    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+    column-gap: 14px;
+  }
 }
 
 .card-meta-label {
