@@ -15,6 +15,7 @@ import {
   mapOpenChamberSessionIds,
   mapOpenChamberSessionTitles,
   mapOpenChamberSessions,
+  mapOpenChamberSidebarSessions,
   parseOpenChamberSyncConfig,
   readOpenChamberSessionSync,
   readOpenChamberSyncedSessions,
@@ -168,6 +169,105 @@ describe('OpenChamber session mapping', () => {
   });
 });
 
+describe('OpenChamber sidebar session mapping', () => {
+  test('maps sidebar sessions outside In work/Done, including Chats, and ignores extension or side sessions', () => {
+    const items = [
+      rawSession({ id: 'ses_work', metadata: { openchamber: { work: { state: 'open' } } } }),
+      rawSession({
+        id: 'ses_chat_new',
+        title: 'Sidebar chat',
+        location: { directory: 'C:/oc/chats/2026-12-27/session-a' },
+        time: { created: 350, updated: 360 },
+        metadata: { openchamber: {} },
+      }),
+      rawSession({
+        id: 'ses_project_new',
+        title: 'Sidebar project',
+        time: { created: 300, updated: 310 },
+        metadata: { openchamber: {} },
+      }),
+      rawSession({
+        id: 'ses_extension',
+        title: 'Extension session',
+        time: { created: 400, updated: 410 },
+        metadata: { openchamber: { startedByExtension: 'kanban-board' } },
+      }),
+      rawSession({
+        id: 'ses_btw',
+        title: 'Side thread',
+        time: { created: 500, updated: 510 },
+        metadata: { openchamber: { kind: 'btw' } },
+      }),
+      rawSession({
+        id: 'ses_child',
+        title: 'Child',
+        parentID: 'ses_work',
+        time: { created: 600, updated: 610 },
+        metadata: { openchamber: {} },
+      }),
+      rawSession({
+        id: 'ses_archived',
+        title: 'Archived',
+        time: { created: 700, updated: 710, archived: 720 },
+        metadata: { openchamber: {} },
+      }),
+    ];
+    const projects = [{ id: 'proj_sidebar', canonical: 'C:/mock/sidebar' }];
+    const result = mapOpenChamberSidebarSessions(items, projects, CONFIG);
+    expect(result.sessions.map((session) => session.sessionId)).toEqual(['ses_chat_new', 'ses_project_new']);
+    expect(result.sessions[0]).toEqual({
+      sessionId: 'ses_chat_new',
+      title: 'Sidebar chat',
+      directory: 'C:/oc/chats/2026-12-27/session-a',
+      project: { ...CHATS_SCOPE },
+      workState: 'open',
+      doneAt: null,
+      createdAt: 350,
+      updatedAt: 360,
+      model: { providerID: 'openrouter', modelID: 'deepseek/deepseek-v4.1-flash' },
+      variant: 'max',
+      agent: 'build',
+    });
+    expect(result.sessions[1]!.project).toEqual({ id: 'path_sidebar', label: 'Sidebar' });
+    expect(result.sessions[1]!.workState).toBe('open');
+    // Newest sidebar-eligible session (the extension and side sessions are skipped).
+    expect(result.latestCreatedAt).toBe(350);
+  });
+
+  test('tracks chat sessions marked done and includes sidebar work sessions in the baseline', () => {
+    const items = [
+      rawSession({
+        id: 'ses_chat_done',
+        location: { directory: 'C:/oc/chats/2026-12-27/session-b' },
+        metadata: { openchamber: { work: { state: 'done', doneAt: 999 } } },
+      }),
+      rawSession({
+        id: 'ses_project_open',
+        time: { created: 900, updated: 950 },
+        metadata: { openchamber: { work: { state: 'open' } } },
+      }),
+    ];
+    const result = mapOpenChamberSidebarSessions(items, [], CONFIG);
+    expect(result.sessions.map((session) => session.sessionId)).toEqual(['ses_chat_done']);
+    expect(result.sessions[0]!.workState).toBe('done');
+    expect(result.sessions[0]!.doneAt).toBe(999);
+    expect(result.sessions[0]!.project).toEqual({ ...CHATS_SCOPE });
+    expect(result.latestCreatedAt).toBe(900);
+  });
+
+  test('round-trips sidebarSyncSince in stored state and rejects invalid values', () => {
+    const state = emptyState();
+    state.sidebarSyncSince = 123456;
+    expect(parseStoredState(JSON.parse(JSON.stringify(state))).sidebarSyncSince).toBe(123456);
+    expect(parseStoredState({ schemaVersion: 1, lastUsedProject: null, cards: [] }).sidebarSyncSince).toBeUndefined();
+    for (const invalid of [-1, '123', null, Number.NaN]) {
+      expect(() =>
+        parseStoredState({ schemaVersion: 1, lastUsedProject: null, cards: [], sidebarSyncSince: invalid }),
+      ).toThrow(/sidebarSyncSince/);
+    }
+  });
+});
+
 describe('OpenChamber session reader', () => {
   test('reads paginated sessions and project canonical paths from the local API', async () => {
     const requests: string[] = [];
@@ -221,6 +321,8 @@ describe('OpenChamber session reader', () => {
       expect(sync.titles.get('ses_two')).toBe('Two title');
       expect(sync.titles.get('ses_none')).toBe('None title');
       expect([...sync.existingSessionIds].sort()).toEqual(['ses_child', 'ses_none', 'ses_one', 'ses_two']);
+      expect(sync.sidebarSessions?.map((session) => session.sessionId)).toEqual(['ses_none']);
+      expect(sync.latestSidebarCreatedAt).toBe(100);
       expect(sync.complete).toBe(true);
       expect(requests.some((url) => url.includes('limit=200'))).toBe(true);
       expect(requests.some((url) => url.includes('cursor=next-1'))).toBe(true);

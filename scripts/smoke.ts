@@ -701,7 +701,9 @@ async function main(): Promise<void> {
       title: typeof input.title === 'string' ? input.title : '',
       agent: typeof input.agent === 'string' ? input.agent : 'build',
       time: { created: Date.now(), updated: Date.now() },
-      metadata: { openchamber: {} },
+      // Like OpenChamber's guest sessions.start, mark board-started sessions
+      // so sidebar auto-import does not treat them as untracked sidebar work.
+      metadata: { openchamber: { startedByExtension: 'kanban-board' } },
     });
   });
   const callbackUrl = await host.listen();
@@ -752,7 +754,13 @@ async function main(): Promise<void> {
     assert.deepEqual(health.json, { ok: true, storage: 'ok' });
     const initial = await request(service, token, 'GET', '/state');
     assert.equal(initial.status, 200);
-    assert.deepEqual(initial.json.state, { schemaVersion: 1, lastUsedProject: null, cards: [] });
+    assert.equal(initial.json.state.schemaVersion, 1);
+    assert.equal(initial.json.state.lastUsedProject, null);
+    assert.deepEqual(initial.json.state.cards, []);
+    assert.ok(
+      initial.json.state.sidebarSyncSince === undefined || typeof initial.json.state.sidebarSyncSince === 'number',
+      'sidebarSyncSince is either unset before the first sync or a timestamp',
+    );
     assert.equal(initial.json.storageError, null);
     assert.equal(initial.json.modelCatalog.defaultModel, 'openrouter/deepseek/deepseek-v4.1-flash-1214');
     assert.deepEqual(initial.json.modelCatalog.variants['openrouter/deepseek/deepseek-v4.1-flash-1214'], [
@@ -1348,7 +1356,7 @@ async function main(): Promise<void> {
       location: { directory: 'C:/mock/sidebar' },
       title: `Session ${id}`,
       agent: 'build',
-      time: { created: syncNow - 5000, updated: syncNow },
+      time: { created: syncNow - 60_000, updated: syncNow },
       metadata: { openchamber: { work: { state: 'open', openedAt: syncNow - 5000, openedBy: 'auto' } } },
       ...overrides,
     });
@@ -1437,6 +1445,49 @@ async function main(): Promise<void> {
       metadataCallsBeforeSync,
       'Sessions already marked done in the sidebar are not written again',
     );
+
+    // A new sidebar session (for example a new Chats session) appears on the
+    // board automatically, including live from its first turn event, before
+    // OpenChamber marks anything In work.
+    const liveSidebarSession = sidebarSession('ses_sidebar_live', {
+      title: 'Sidebar live chat',
+      projectID: 'proj_chat_live',
+      location: { directory: join(openChamberDataDir, 'chats', '2026-12-27', 'session-live') },
+      time: { created: Date.now(), updated: Date.now() },
+      metadata: { openchamber: {} },
+    });
+    upsertSidebarSession(liveSidebarSession);
+    statusMap.set('ses_sidebar_live', 'busy');
+    reply = await event('turn-started', 'ses_sidebar_live');
+    assert.deepEqual(reply.json, { ok: true });
+    await waitFor('new sidebar session imported live from turn-started', async () =>
+      Boolean(cardBySession(await getState(), 'ses_sidebar_live')));
+    const liveSidebarCard = cardBySession(await getState(), 'ses_sidebar_live');
+    assert.equal(liveSidebarCard.column, 'in-progress');
+    assert.equal(liveSidebarCard.reviewReason, null);
+    assert.equal(liveSidebarCard.imported, true);
+    assert.equal(liveSidebarCard.prompt, '');
+    assert.equal(liveSidebarCard.title, 'Sidebar live chat');
+    assert.deepEqual(liveSidebarCard.project, { id: CHATS_SCOPE_ID, label: 'Chats' });
+
+    // Once the prompt has been answered (idle), the card moves to Review · Finished.
+    statusMap.set('ses_sidebar_live', 'idle');
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('new sidebar session idle lands in Review · Finished', async () => {
+      const card = cardBySession(await getState(), 'ses_sidebar_live');
+      return card?.column === 'review' && card.reviewReason === 'finished';
+    });
+
+    // Archiving the sidebar session removes its auto-imported card.
+    upsertSidebarSession({
+      ...liveSidebarSession,
+      time: { ...liveSidebarSession.time, archived: Date.now() + 1 },
+    });
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('archived new sidebar session card removed', async () =>
+      cardBySession(await getState(), 'ses_sidebar_live') === undefined);
 
     // A session title changed in OpenChamber (including Rename with AI) updates the linked card.
     openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_idle')!.title = 'AI renamed idle';

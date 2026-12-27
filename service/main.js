@@ -1410,7 +1410,20 @@ function parseStoredState(value) {
     ids.add(card.id);
     cards.push(card);
   }
-  return { schemaVersion: SCHEMA_VERSION, lastUsedProject, cards };
+  const rawSidebarSyncSince = value.sidebarSyncSince;
+  let sidebarSyncSince;
+  if (rawSidebarSyncSince !== undefined) {
+    if (typeof rawSidebarSyncSince !== "number" || !Number.isFinite(rawSidebarSyncSince) || rawSidebarSyncSince < 0) {
+      fail("sidebarSyncSince must be a timestamp.");
+    }
+    sidebarSyncSince = rawSidebarSyncSince;
+  }
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    lastUsedProject,
+    cards,
+    ...sidebarSyncSince !== undefined ? { sidebarSyncSince } : {}
+  };
 }
 
 // src/service/agents.ts
@@ -2034,25 +2047,24 @@ function parseOpenCodeProjects(data) {
   }
   return projects;
 }
-function mapOpenChamberSessions(items, projects, config) {
+var SIDEBAR_SKIPPED_KINDS = new Set(["review", "btw", "scheduled"]);
+function collectSessionRows(items, projects, config) {
   const canonicalByProjectId = new Map;
   for (const project of projects)
     canonicalByProjectId.set(project.id, project.canonical);
   const seen = new Set;
-  const synced = [];
+  const rows = [];
   for (const raw of items) {
     if (!isRecord(raw))
       continue;
     const sessionId = asTrimmedString(raw.id);
-    if (!sessionId || seen.has(sessionId))
+    if (!sessionId || sessionId.length > SESSION_ID_MAX || seen.has(sessionId))
       continue;
     if (isChildSession(raw))
       continue;
     const location = isRecord(raw.location) ? raw.location : null;
     const directory = asTrimmedString(location?.directory) || asTrimmedString(raw.directory);
     if (directory.length > DIRECTORY_MAX)
-      continue;
-    if (isInChatDirectory(directory, config.chatRoot))
       continue;
     const time = isRecord(raw.time) ? raw.time : null;
     if (typeof time?.archived === "number" && time.archived > 0)
@@ -2061,36 +2073,85 @@ function mapOpenChamberSessions(items, projects, config) {
     const openchamber = metadata && isRecord(metadata.openchamber) ? metadata.openchamber : null;
     const work = openchamber && isRecord(openchamber.work) ? openchamber.work : null;
     const state = work?.state;
-    if (state !== "open" && state !== "done")
-      continue;
-    if (state === "open") {
-      if (!config.sessionWorkEnabled)
-        continue;
-      if (!config.sessionWorkIncludesPinned && isPinned(openchamber))
-        continue;
-    }
+    const workState = state === "open" || state === "done" ? state : null;
     const projectId = asTrimmedString(raw.projectID);
     const canonical = projectId && canonicalByProjectId.get(projectId) || directory;
     const project = resolveProjectScope(canonical, directory, projectId, config);
     const modelRaw = isRecord(raw.model) ? raw.model : null;
     const variant = asTrimmedString(modelRaw?.variant).slice(0, VARIANT_MAX) || null;
     const agent = asTrimmedString(raw.agent).slice(0, AGENT_MAX) || null;
+    const kind = asTrimmedString(openchamber?.kind);
+    const startedByExtension = asTrimmedString(openchamber?.startedByExtension);
     seen.add(sessionId);
-    synced.push({
+    rows.push({
       sessionId,
       title: asTrimmedString(raw.title),
-      directory: directory || null,
+      directory,
       project,
-      workState: state,
+      workState,
       doneAt: asTimestamp(work?.doneAt),
       createdAt: asTimestamp(time?.created),
       updatedAt: asTimestamp(time?.updated),
       model: safeModel(modelRaw),
       variant,
-      agent
+      agent,
+      pinned: isPinned(openchamber),
+      chatDirectory: isInChatDirectory(directory, config.chatRoot),
+      sidebarEligible: startedByExtension.length === 0 && !SIDEBAR_SKIPPED_KINDS.has(kind)
     });
   }
+  return rows;
+}
+function syncedFromRow(row, workState, doneAt = row.doneAt) {
+  return {
+    sessionId: row.sessionId,
+    title: row.title,
+    directory: row.directory || null,
+    project: row.project,
+    workState,
+    doneAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    model: row.model,
+    variant: row.variant,
+    agent: row.agent
+  };
+}
+function mapWorkSessions(rows, config) {
+  const synced = [];
+  for (const row of rows) {
+    if (row.chatDirectory)
+      continue;
+    if (row.workState === null)
+      continue;
+    if (row.workState === "open") {
+      if (!config.sessionWorkEnabled)
+        continue;
+      if (!config.sessionWorkIncludesPinned && row.pinned)
+        continue;
+    }
+    synced.push(syncedFromRow(row, row.workState));
+  }
   return synced;
+}
+function mapSidebarTrackedSessions(rows, workSessions) {
+  const workIds = new Set(workSessions.map((session) => session.sessionId));
+  const sessions = [];
+  let latestCreatedAt = null;
+  for (const row of rows) {
+    if (!row.sidebarEligible)
+      continue;
+    if (row.createdAt !== null && (latestCreatedAt === null || row.createdAt > latestCreatedAt)) {
+      latestCreatedAt = row.createdAt;
+    }
+    if (row.createdAt === null)
+      continue;
+    if (workIds.has(row.sessionId))
+      continue;
+    const done = row.workState === "done";
+    sessions.push(syncedFromRow(row, done ? "done" : "open", done ? row.doneAt ?? row.updatedAt ?? null : null));
+  }
+  return { sessions, latestCreatedAt };
 }
 async function fetchJson2(fetchImpl, url, timeoutMs) {
   let response;
@@ -2189,8 +2250,14 @@ async function readOpenChamberSessionSync(options = {}) {
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
     fetchJson2(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null)
   ]);
+  const projects = parseOpenCodeProjects(projectRows);
+  const rows = collectSessionRows(items, projects, config);
+  const workSessions = mapWorkSessions(rows, config);
+  const sidebar = mapSidebarTrackedSessions(rows, workSessions);
   return {
-    sessions: mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config),
+    sessions: workSessions,
+    sidebarSessions: sidebar.sessions,
+    latestSidebarCreatedAt: sidebar.latestCreatedAt,
     titles: mapOpenChamberSessionTitles(items),
     existingSessionIds: mapOpenChamberSessionIds(items),
     complete
@@ -2281,6 +2348,20 @@ var NEEDS_INPUT_MARK = {
   tone: "warning",
   text: "Needs input"
 };
+var UNLINKED_SESSION_RECONCILE_EVENTS = new Set(["turn-started", "turn-finished", "turn-failed"]);
+function mergeSessionsForSync(sessionSync, sidebarSince) {
+  const merged = [...sessionSync.sessions];
+  const seen = new Set(merged.map((session) => session.sessionId));
+  for (const session of sessionSync.sidebarSessions ?? []) {
+    if (seen.has(session.sessionId))
+      continue;
+    if (typeof session.createdAt !== "number" || session.createdAt < sidebarSince)
+      continue;
+    seen.add(session.sessionId);
+    merged.push(session);
+  }
+  return merged;
+}
 function describeError2(error) {
   if (error instanceof Error && error.message.trim())
     return error.message.trim();
@@ -2343,6 +2424,8 @@ class KanbanService {
   workMarkedSessions = new Set;
   pendingTitleRenames = new Map;
   lastSessionSyncError = null;
+  eventReconcileScheduled = false;
+  eventReconcilePending = false;
   effects = new Set;
   effectChain = Promise.resolve();
   reconcileChain = Promise.resolve();
@@ -2681,6 +2764,7 @@ class KanbanService {
       } catch (storeError) {
         this.log(`Could not record the failed start for ${start.cardId}: ${logError(storeError)}`);
       }
+      this.resumePendingEventReconcile();
       return;
     }
     const pending = { entry: null };
@@ -2701,6 +2785,7 @@ class KanbanService {
         this.forgetTitleRename(pending.entry);
       this.log(`Session ${started.sessionId} started for ${start.cardId}, but linking it failed: ${logError(error)}`);
     }
+    this.resumePendingEventReconcile();
   }
   async handleSessionEvent(event) {
     if (event.type === "session-deleted") {
@@ -2722,7 +2807,42 @@ class KanbanService {
     });
     if (result.changed)
       this.schedulePublish();
+    if (UNLINKED_SESSION_RECONCILE_EVENTS.has(event.type) && !this.store.getState().cards.some((card) => card.linkedSessionId === event.sessionId)) {
+      this.scheduleEventReconcile();
+    }
     return { changed: result.changed, cardIds: result.value };
+  }
+  hasStartingCard() {
+    return this.store.getState().cards.some((card) => card.startAttempt?.state === "starting");
+  }
+  scheduleEventReconcile() {
+    if (this.eventReconcileScheduled)
+      return;
+    if (this.hasStartingCard()) {
+      this.eventReconcilePending = true;
+      return;
+    }
+    this.eventReconcileScheduled = true;
+    let task;
+    task = this.reconcile().then(() => {
+      return;
+    }, (error) => {
+      this.log(`Event-triggered reconciliation failed: ${logError(error)}`);
+    }).finally(() => {
+      this.eventReconcileScheduled = false;
+      this.background.delete(task);
+      if (this.eventReconcilePending) {
+        this.eventReconcilePending = false;
+        this.scheduleEventReconcile();
+      }
+    });
+    this.background.add(task);
+  }
+  resumePendingEventReconcile() {
+    if (!this.eventReconcilePending)
+      return;
+    this.eventReconcilePending = false;
+    this.scheduleEventReconcile();
   }
   reconcile() {
     const run = this.reconcileChain.then(() => this.reconcileNow(), () => this.reconcileNow());
@@ -2751,12 +2871,19 @@ class KanbanService {
       }
     }
     if (sessionSync !== null) {
-      const { sessions, titles, existingSessionIds, complete } = sessionSync;
+      const { titles, existingSessionIds, complete } = sessionSync;
       const knownSessionIds = complete ? existingSessionIds : undefined;
       const now = this.now();
       const retryRenameSessions = new Set;
+      const initialSidebarSince = typeof sessionSync.latestSidebarCreatedAt === "number" ? sessionSync.latestSidebarCreatedAt : syncStartedAt;
       const syncOutcome = await this.store.mutate((draft) => {
         const before = new Map(draft.cards.map((card) => [card.id, structuredClone(card)]));
+        let baselineChanged = false;
+        if (typeof draft.sidebarSyncSince !== "number") {
+          draft.sidebarSyncSince = initialSidebarSince;
+          baselineChanged = true;
+        }
+        const sessions = mergeSessionsForSync(sessionSync, draft.sidebarSyncSince);
         const applied = applySessionSync(draft, sessions, {
           now,
           newId: () => this.newId(),
@@ -2783,8 +2910,8 @@ class KanbanService {
         }
         const titleApplied = applySessionTitleSync(draft, titlesForCards, now);
         return {
-          changed: applied.changed || titleApplied.changed,
-          value: { applied, titleApplied, removedCards }
+          changed: applied.changed || titleApplied.changed || baselineChanged,
+          value: { applied, titleApplied, removedCards, sessions }
         };
       });
       for (const id of syncOutcome.value.applied.changedIds)
@@ -2794,7 +2921,7 @@ class KanbanService {
       await this.cleanupRemovedCards(syncOutcome.value.removedCards, "a card removed from the board");
       for (const sessionId of retryRenameSessions)
         this.enqueueTitleRename(sessionId);
-      for (const session of sessions) {
+      for (const session of syncOutcome.value.sessions) {
         const sessionId = session.sessionId.trim();
         if (!sessionId)
           continue;

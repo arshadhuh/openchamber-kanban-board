@@ -88,15 +88,16 @@ bun run docs-shots.mjs   # regenerate docs/screenshots from the built panel (if 
 
 ## Sidebar sync
 
-Mirrors OpenChamber's sidebar session state across all projects; backfills on reconcile and follows changes while the board is open. Rules mirror OpenChamber's In work/Done behavior:
+Mirrors OpenChamber's sidebar session state across all projects; backfills on reconcile and follows changes while the board is open. Rules mirror OpenChamber's In work/Done behavior and also pick up new sidebar sessions:
 
 - In work (`open`) sessions import as cards in Review initially; reconciliation then moves busy ones to In Progress and waiting ones to Review · Needs input. Marked-done (`done`) sessions import into Done.
+- **New sidebar sessions** — top-level sessions the user starts from OpenChamber's sidebar that are not in In work/Done (project sessions before OpenChamber writes work metadata, and new **Chats** sessions, which OpenChamber never auto-marks In work) — also import automatically once their turn starts. Chats sessions map to the **Chats** project chip. The first successful sync records `sidebarSyncSince` (the newest existing sidebar-eligible session creation time) in state; only sidebar sessions created at or after it are imported, so older session history is not backfilled. A chat card moved to Done writes `work.state: 'done'` metadata, which keeps mapping it as Done instead of letting it leave the tracked set.
 - Existing linked cards follow the same state. A Done card moves back to Review · Finished when its session re-enters In work (new message or **Track as in work**). Reopening a marked-done session moves its card back; archiving it removes an auto-imported card.
-- Matching OpenChamber's In work rule, chat sessions, child sessions, archived sessions, untracked sessions, and pinned sessions (unless `sessionWorkIncludesPinned` is on) are skipped. When `sessionWorkEnabled` is off, no In work sessions are imported.
+- Matching OpenChamber's In work rule, chat directories, child sessions, archived sessions, and pinned sessions (unless `sessionWorkIncludesPinned` is on) are skipped for In work/Done membership. `review`/`btw`/`scheduled` side threads and extension-started sessions (`startedByExtension`) are skipped for sidebar-session auto-import. When `sessionWorkEnabled` is off, no In work sessions are imported (new sidebar sessions still import after the baseline).
 - Auto-imported cards are flagged `imported: true` in state, may have an empty prompt, and have no prompt field in the editor. Their title follows session title sync (manual renames and AI-generated titles update the card); their model and agent are captured at import and later model switches do not rewrite them. Deleting an auto-imported card does not delete the session; it can return on a later reconcile while the session is still In work or done.
 - Deleting a session in OpenChamber removes its linked card from the board, including board-created and Done cards. The `session-deleted` guest event handles this immediately; reconcile also removes any linked card whose session is missing from a complete `/api/session` list (skipped for cards linked after the list fetch started, and skipped if the list fetch was incomplete). Archived sessions still exist, so board-created linked cards stay; auto-imported cards still mirror In work/Done. Deleting a card still never deletes its session.
 - Imported sessions map to board projects by OpenChamber's project list and `settings.json` project paths (worktrees map to their project root; chat directories map to Chats; unknown paths get a `path_<base64url>` project id).
-- Live updates rely on the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms) and include session titles in the snapshot signature, so title-only renames trigger reconcile. A closed board catches up on its next reconcile.
+- Live updates rely on two paths: the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms, includes session titles in the snapshot signature so title-only renames trigger reconcile), and the service's existing `sessionEvents` grant. When `turn-started`, `turn-finished`, or `turn-failed` arrives for a session with no linked card, the service schedules a coalesced background reconcile; it is deferred while a board-created start is in flight so the new session is not imported as a second card. This picks up new Chats sessions live even though they belong to no registered project. A closed board catches up on its next reconcile.
 - Reads sessions and projects from the local desktop API (`GET /api/session` with cursor pagination and `GET /api/project`) plus `projects`, `sessionWorkEnabled`, and `sessionWorkIncludesPinned` from `settings.json`. Session titles and the set of existing session IDs are collected for every returned session (including chats, archived, and sessions outside In work/done) so linked cards keep their titles current and deleted sessions are detected. If the local API is unavailable or password-protected, sync is skipped and logged once per error; board-created cards keep working.
 
 ## Model catalog, Thinking, agents, defaults
@@ -157,6 +158,7 @@ Global state (schema version 1):
 
 - `schemaVersion`: `1`
 - `lastUsedProject`: `{ id, label } | null`
+- `sidebarSyncSince`: optional timestamp — creation-time baseline for auto-importing new sidebar sessions (set by the first successful session sync; older sessions are not imported)
 - `cards`: newest first
 
 Per card:

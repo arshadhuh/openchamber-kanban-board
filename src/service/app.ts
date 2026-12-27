@@ -68,6 +68,23 @@ export const NEEDS_INPUT_MARK: ServiceMark = {
   text: 'Needs input',
 };
 
+// Turn events for a session with no linked card mean the user started or
+// continued a sidebar session. Reconciling imports new sidebar sessions right
+// away and refreshes their status.
+const UNLINKED_SESSION_RECONCILE_EVENTS = new Set(['turn-started', 'turn-finished', 'turn-failed']);
+
+function mergeSessionsForSync(sessionSync: OpenChamberSessionSync, sidebarSince: number): SyncedSession[] {
+  const merged: SyncedSession[] = [...sessionSync.sessions];
+  const seen = new Set(merged.map((session) => session.sessionId));
+  for (const session of sessionSync.sidebarSessions ?? []) {
+    if (seen.has(session.sessionId)) continue;
+    if (typeof session.createdAt !== 'number' || session.createdAt < sidebarSince) continue;
+    seen.add(session.sessionId);
+    merged.push(session);
+  }
+  return merged;
+}
+
 export type KanbanHost = {
   sessions: {
     start: ServiceHost['sessions']['start'];
@@ -188,6 +205,8 @@ export class KanbanService {
   private readonly workMarkedSessions = new Set<string>();
   private readonly pendingTitleRenames = new Map<string, PendingTitleRename>();
   private lastSessionSyncError: string | null = null;
+  private eventReconcileScheduled = false;
+  private eventReconcilePending = false;
   private readonly effects = new Set<Promise<void>>();
   private effectChain: Promise<void> = Promise.resolve();
   private reconcileChain: Promise<unknown> = Promise.resolve();
@@ -571,6 +590,7 @@ export class KanbanService {
       } catch (storeError) {
         this.log(`Could not record the failed start for ${start.cardId}: ${logError(storeError)}`);
       }
+      this.resumePendingEventReconcile();
       return;
     }
 
@@ -592,6 +612,7 @@ export class KanbanService {
       if (pending.entry) this.forgetTitleRename(pending.entry);
       this.log(`Session ${started.sessionId} started for ${start.cardId}, but linking it failed: ${logError(error)}`);
     }
+    this.resumePendingEventReconcile();
   }
 
   async handleSessionEvent(event: { type: string; sessionId: string }): Promise<{ changed: boolean; cardIds: string[] }> {
@@ -615,7 +636,52 @@ export class KanbanService {
       return { changed: applied.changed, value: applied.cardIds };
     });
     if (result.changed) this.schedulePublish();
+    if (
+      UNLINKED_SESSION_RECONCILE_EVENTS.has(event.type)
+      && !this.store.getState().cards.some((card) => card.linkedSessionId === event.sessionId)
+    ) {
+      this.scheduleEventReconcile();
+    }
     return { changed: result.changed, cardIds: result.value };
+  }
+
+  private hasStartingCard(): boolean {
+    return this.store.getState().cards.some((card) => card.startAttempt?.state === 'starting');
+  }
+
+  /** Import a sidebar session that just became active without waiting for a board reopen. */
+  private scheduleEventReconcile(): void {
+    if (this.eventReconcileScheduled) return;
+    if (this.hasStartingCard()) {
+      // A board start is creating its own session; wait until it links so the
+      // new session is not imported as a second card.
+      this.eventReconcilePending = true;
+      return;
+    }
+    this.eventReconcileScheduled = true;
+    let task: Promise<void>;
+    task = this.reconcile()
+      .then(
+        () => undefined,
+        (error) => {
+          this.log(`Event-triggered reconciliation failed: ${logError(error)}`);
+        },
+      )
+      .finally(() => {
+        this.eventReconcileScheduled = false;
+        this.background.delete(task);
+        if (this.eventReconcilePending) {
+          this.eventReconcilePending = false;
+          this.scheduleEventReconcile();
+        }
+      });
+    this.background.add(task);
+  }
+
+  private resumePendingEventReconcile(): void {
+    if (!this.eventReconcilePending) return;
+    this.eventReconcilePending = false;
+    this.scheduleEventReconcile();
   }
 
   reconcile(): Promise<ReconcileReport> {
@@ -650,12 +716,21 @@ export class KanbanService {
     }
 
     if (sessionSync !== null) {
-      const { sessions, titles, existingSessionIds, complete } = sessionSync;
+      const { titles, existingSessionIds, complete } = sessionSync;
       const knownSessionIds = complete ? existingSessionIds : undefined;
       const now = this.now();
       const retryRenameSessions = new Set<string>();
+      const initialSidebarSince = typeof sessionSync.latestSidebarCreatedAt === 'number'
+        ? sessionSync.latestSidebarCreatedAt
+        : syncStartedAt;
       const syncOutcome = await this.store.mutate((draft) => {
         const before = new Map(draft.cards.map((card) => [card.id, structuredClone(card)]));
+        let baselineChanged = false;
+        if (typeof draft.sidebarSyncSince !== 'number') {
+          draft.sidebarSyncSince = initialSidebarSince;
+          baselineChanged = true;
+        }
+        const sessions = mergeSessionsForSync(sessionSync, draft.sidebarSyncSince);
         const applied = applySessionSync(draft, sessions, {
           now,
           newId: () => this.newId(),
@@ -685,8 +760,8 @@ export class KanbanService {
         }
         const titleApplied = applySessionTitleSync(draft, titlesForCards, now);
         return {
-          changed: applied.changed || titleApplied.changed,
-          value: { applied, titleApplied, removedCards },
+          changed: applied.changed || titleApplied.changed || baselineChanged,
+          value: { applied, titleApplied, removedCards, sessions },
         };
       });
       for (const id of syncOutcome.value.applied.changedIds) changedIds.add(id);
@@ -694,7 +769,7 @@ export class KanbanService {
       await this.cleanupRemovedCards(syncOutcome.value.removedCards, 'a card removed from the board');
       for (const sessionId of retryRenameSessions) this.enqueueTitleRename(sessionId);
 
-      for (const session of sessions) {
+      for (const session of syncOutcome.value.sessions) {
         const sessionId = session.sessionId.trim();
         if (!sessionId) continue;
         if (session.workState === 'done') this.workMarkedSessions.add(sessionId);

@@ -189,26 +189,49 @@ function parseOpenCodeProjects(data: unknown): OpenCodeProjectRef[] {
   return projects;
 }
 
-export function mapOpenChamberSessions(
+const SIDEBAR_SKIPPED_KINDS = new Set(['review', 'btw', 'scheduled']);
+
+type SessionRow = {
+  sessionId: string;
+  title: string;
+  directory: string;
+  project: ProjectScope;
+  workState: SyncedSessionWorkState | null;
+  doneAt: number | null;
+  createdAt: number | null;
+  updatedAt: number | null;
+  model: SyncedSession['model'];
+  variant: string | null;
+  agent: string | null;
+  pinned: boolean;
+  chatDirectory: boolean;
+  /**
+   * True for top-level user-facing sessions OpenChamber did not start on
+   * behalf of an extension (review/btw/scheduled side threads are excluded).
+   * These are the sessions a user starts from OpenChamber's own sidebar.
+   */
+  sidebarEligible: boolean;
+};
+
+function collectSessionRows(
   items: readonly unknown[],
   projects: readonly OpenCodeProjectRef[],
   config: OpenChamberSyncConfig,
-): SyncedSession[] {
+): SessionRow[] {
   const canonicalByProjectId = new Map<string, string>();
   for (const project of projects) canonicalByProjectId.set(project.id, project.canonical);
   const seen = new Set<string>();
-  const synced: SyncedSession[] = [];
+  const rows: SessionRow[] = [];
 
   for (const raw of items) {
     if (!isRecord(raw)) continue;
     const sessionId = asTrimmedString(raw.id);
-    if (!sessionId || seen.has(sessionId)) continue;
+    if (!sessionId || sessionId.length > SESSION_ID_MAX || seen.has(sessionId)) continue;
     if (isChildSession(raw)) continue;
 
     const location = isRecord(raw.location) ? raw.location : null;
     const directory = asTrimmedString(location?.directory) || asTrimmedString(raw.directory);
     if (directory.length > DIRECTORY_MAX) continue;
-    if (isInChatDirectory(directory, config.chatRoot)) continue;
 
     const time = isRecord(raw.time) ? raw.time : null;
     if (typeof time?.archived === 'number' && time.archived > 0) continue;
@@ -217,11 +240,9 @@ export function mapOpenChamberSessions(
     const openchamber = metadata && isRecord(metadata.openchamber) ? metadata.openchamber : null;
     const work = openchamber && isRecord(openchamber.work) ? openchamber.work : null;
     const state = work?.state;
-    if (state !== 'open' && state !== 'done') continue;
-    if (state === 'open') {
-      if (!config.sessionWorkEnabled) continue;
-      if (!config.sessionWorkIncludesPinned && isPinned(openchamber)) continue;
-    }
+    const workState: SyncedSessionWorkState | null = state === 'open' || state === 'done'
+      ? (state as SyncedSessionWorkState)
+      : null;
 
     const projectId = asTrimmedString(raw.projectID);
     const canonical = (projectId && canonicalByProjectId.get(projectId)) || directory;
@@ -229,23 +250,123 @@ export function mapOpenChamberSessions(
     const modelRaw = isRecord(raw.model) ? raw.model : null;
     const variant = asTrimmedString(modelRaw?.variant).slice(0, VARIANT_MAX) || null;
     const agent = asTrimmedString(raw.agent).slice(0, AGENT_MAX) || null;
+    const kind = asTrimmedString(openchamber?.kind);
+    const startedByExtension = asTrimmedString(openchamber?.startedByExtension);
 
     seen.add(sessionId);
-    synced.push({
+    rows.push({
       sessionId,
       title: asTrimmedString(raw.title),
-      directory: directory || null,
+      directory,
       project,
-      workState: state as SyncedSessionWorkState,
+      workState,
       doneAt: asTimestamp(work?.doneAt),
       createdAt: asTimestamp(time?.created),
       updatedAt: asTimestamp(time?.updated),
       model: safeModel(modelRaw),
       variant,
       agent,
+      pinned: isPinned(openchamber),
+      chatDirectory: isInChatDirectory(directory, config.chatRoot),
+      sidebarEligible: startedByExtension.length === 0 && !SIDEBAR_SKIPPED_KINDS.has(kind),
     });
   }
+  return rows;
+}
+
+function syncedFromRow(
+  row: SessionRow,
+  workState: SyncedSessionWorkState,
+  doneAt: number | null = row.doneAt,
+): SyncedSession {
+  return {
+    sessionId: row.sessionId,
+    title: row.title,
+    directory: row.directory || null,
+    project: row.project,
+    workState,
+    doneAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    model: row.model,
+    variant: row.variant,
+    agent: row.agent,
+  };
+}
+
+/**
+ * Mirrors OpenChamber's In work and Done lists. Chat directories are excluded
+ * because OpenChamber never puts chat sessions in those lists.
+ */
+function mapWorkSessions(rows: readonly SessionRow[], config: OpenChamberSyncConfig): SyncedSession[] {
+  const synced: SyncedSession[] = [];
+  for (const row of rows) {
+    if (row.chatDirectory) continue;
+    if (row.workState === null) continue;
+    if (row.workState === 'open') {
+      if (!config.sessionWorkEnabled) continue;
+      if (!config.sessionWorkIncludesPinned && row.pinned) continue;
+    }
+    synced.push(syncedFromRow(row, row.workState));
+  }
   return synced;
+}
+
+/**
+ * Sessions a user starts from OpenChamber's own sidebar that are not (yet) in
+ * the In work / Done lists: new Chats sessions (chats are never auto-marked In
+ * work), project sessions before OpenChamber writes their work metadata, and
+ * chat sessions whose work metadata was written when a board card moved to
+ * Done. The service limits these to sessions created at or after its persisted
+ * sidebar baseline, so older session history is never imported.
+ */
+function mapSidebarTrackedSessions(
+  rows: readonly SessionRow[],
+  workSessions: readonly SyncedSession[],
+): { sessions: SyncedSession[]; latestCreatedAt: number | null } {
+  const workIds = new Set(workSessions.map((session) => session.sessionId));
+  const sessions: SyncedSession[] = [];
+  let latestCreatedAt: number | null = null;
+  for (const row of rows) {
+    if (!row.sidebarEligible) continue;
+    if (row.createdAt !== null && (latestCreatedAt === null || row.createdAt > latestCreatedAt)) {
+      latestCreatedAt = row.createdAt;
+    }
+    if (row.createdAt === null) continue;
+    if (workIds.has(row.sessionId)) continue;
+    const done = row.workState === 'done';
+    sessions.push(
+      syncedFromRow(
+        row,
+        done ? 'done' : 'open',
+        done ? (row.doneAt ?? row.updatedAt ?? null) : null,
+      ),
+    );
+  }
+  return { sessions, latestCreatedAt };
+}
+
+export function mapOpenChamberSessions(
+  items: readonly unknown[],
+  projects: readonly OpenCodeProjectRef[],
+  config: OpenChamberSyncConfig,
+): SyncedSession[] {
+  return mapWorkSessions(collectSessionRows(items, projects, config), config);
+}
+
+/**
+ * Maps sidebar-started sessions that are outside OpenChamber's In work / Done
+ * lists, plus the newest sidebar-eligible session creation time used as the
+ * service's initial import baseline. Older sessions are filtered by the caller.
+ */
+export function mapOpenChamberSidebarSessions(
+  items: readonly unknown[],
+  projects: readonly OpenCodeProjectRef[],
+  config: OpenChamberSyncConfig,
+): { sessions: SyncedSession[]; latestCreatedAt: number | null } {
+  const rows = collectSessionRows(items, projects, config);
+  const workSessions = mapWorkSessions(rows, config);
+  return mapSidebarTrackedSessions(rows, workSessions);
 }
 
 async function fetchJson(
@@ -306,7 +427,17 @@ async function fetchAllSessionItems(
 }
 
 export type OpenChamberSessionSync = {
+  /** Sessions in OpenChamber's In work / Done lists (busy/idle is checked later). */
   sessions: SyncedSession[];
+  /**
+   * Top-level sidebar-started sessions outside In work / Done (new Chats
+   * sessions, project sessions before work metadata, chat sessions marked done
+   * from the board). Mapped with workState 'open' unless marked done. The
+   * service imports only those created at or after its persisted baseline.
+   */
+  sidebarSessions?: SyncedSession[];
+  /** Newest sidebar-eligible session creation time, for the initial baseline. */
+  latestSidebarCreatedAt?: number | null;
   titles: Map<string, string>;
   /**
    * Every valid session id the local API returned, including chats, archived,
@@ -373,8 +504,14 @@ export async function readOpenChamberSessionSync(
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
     fetchJson(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null),
   ]);
+  const projects = parseOpenCodeProjects(projectRows);
+  const rows = collectSessionRows(items, projects, config);
+  const workSessions = mapWorkSessions(rows, config);
+  const sidebar = mapSidebarTrackedSessions(rows, workSessions);
   return {
-    sessions: mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config),
+    sessions: workSessions,
+    sidebarSessions: sidebar.sessions,
+    latestSidebarCreatedAt: sidebar.latestCreatedAt,
     titles: mapOpenChamberSessionTitles(items),
     existingSessionIds: mapOpenChamberSessionIds(items),
     complete,

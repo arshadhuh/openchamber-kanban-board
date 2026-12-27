@@ -135,6 +135,13 @@ export type KanbanState = {
   schemaVersion: typeof SCHEMA_VERSION;
   lastUsedProject: ProjectScope | null;
   cards: Card[];
+  /**
+   * Creation-time baseline for sidebar-started sessions. Sessions created at or
+   * after this timestamp are mirrored onto the board even before OpenChamber
+   * marks them In work (for example new Chats sessions). Older history is left
+   * alone. Absent until the first successful session sync sets it.
+   */
+  sidebarSyncSince?: number;
 };
 
 export type StartPayload = {
@@ -1478,5 +1485,22 @@ export function parseStoredState(value: unknown): KanbanState {
     ids.add(card.id);
     cards.push(card);
   }
-  return { schemaVersion: SCHEMA_VERSION, lastUsedProject, cards };
+  const rawSidebarSyncSince = value.sidebarSyncSince;
+  let sidebarSyncSince: number | undefined;
+  if (rawSidebarSyncSince !== undefined) {
+    if (
+      typeof rawSidebarSyncSince !== 'number'
+      || !Number.isFinite(rawSidebarSyncSince)
+      || rawSidebarSyncSince < 0
+    ) {
+      fail('sidebarSyncSince must be a timestamp.');
+    }
+    sidebarSyncSince = rawSidebarSyncSince;
+  }
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    lastUsedProject,
+    cards,
+    ...(sidebarSyncSince !== undefined ? { sidebarSyncSince } : {}),
+  };
 }
