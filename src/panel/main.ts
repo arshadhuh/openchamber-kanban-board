@@ -1555,6 +1555,21 @@ async function runCardAction(cardId: string, action: string, fn: () => Promise<v
   }
 }
 
+function requestHostCloseSessionTab(sessionId: string): void {
+  if (window.parent === window) return;
+  // Handled by the local OpenChamber host patch. Unpatched hosts ignore the
+  // unknown SDK message, so finishing a card still works without the patch.
+  window.parent.postMessage(
+    {
+      channel: 'openchamber.sdk',
+      v: 1,
+      type: 'kb-close-session-tab',
+      payload: { sessionId },
+    },
+    '*',
+  );
+}
+
 function handleMove(card: KanbanCard, to: MoveTarget): Promise<void> {
   return runCardAction(card.id, to, async () => {
     if (to === 'ready') {
@@ -1562,6 +1577,7 @@ function handleMove(card: KanbanCard, to: MoveTarget): Promise<void> {
       if (problem) throw new Error(problem);
     }
     await api('POST', `/cards/${encodeURIComponent(card.id)}/transition`, { to, expectedRevision: card.revision });
+    if (to === 'done' && card.linkedSessionId) requestHostCloseSessionTab(card.linkedSessionId);
     await reloadState();
   });
 }

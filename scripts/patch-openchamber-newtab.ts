@@ -1,17 +1,24 @@
 // Local OpenChamber 2.12.1 host patch for the Kanban Board extension.
 //
-// Problem: guest panels call host.openSession(sessionId), which OpenChamber routes
-// through openGuestSession -> setCurrentSession(). With session tabs enabled, a
-// newly opened session lands in OpenChamber's single preview tab and replaces the
-// previous one. OpenChamber's own "Open in > New tab" action calls pinTab() first,
-// but the guest API does not expose pinTab/newTab.
+// Problems:
+// 1. Guest panels call host.openSession(sessionId), which OpenChamber routes
+//    through openGuestSession -> setCurrentSession(). With session tabs enabled,
+//    a newly opened session lands in OpenChamber's single preview tab and
+//    replaces the previous one. OpenChamber's own "Open in > New tab" action
+//    calls pinTab() first, but the guest API does not expose pinTab/newTab.
+//    This patch makes openGuestSession call pinTab(id) before
+//    setCurrentSession, so every session opened from an extension is pinned
+//    into its own header tab.
+// 2. OpenChamber's guest API has no call to close a session tab either. The
+//    Kanban Board panel asks the host to close a linked session's tab when its
+//    card moves from Review to Done by posting a `kb-close-session-tab` message
+//    on the SDK channel. This patch handles that message in PluginPane and
+//    closes the tab (switching away first when it is the active tab).
 //
-// This patch makes openGuestSession call useSessionTabsStore.getState().pinTab(id)
-// before setCurrentSession, so every session opened from an extension is pinned
-// into its own header tab. Because OpenChamber serves hashed JS with an immutable
-// cache header, every JS file whose contents change is published under a new
-// `-kb.js` filename and every reference to it is rewritten (transitively), while
-// the no-cache HTML entry files are updated in place.
+// Because OpenChamber serves hashed JS with an immutable cache header, every
+// JS file whose contents change is published under a new `-kb.js` filename and
+// every reference to it is rewritten (transitively), while the no-cache HTML
+// entry files are updated in place.
 //
 // Usage (from the repo root): bun scripts/patch-openchamber-newtab.ts
 // After an OpenChamber update, run it again to re-apply.
@@ -34,6 +41,20 @@ const importNeedle = 'yp as de}from"./useProjectsStore-Bzj04sjB.js";';
 const callNeedle = 'tn(e2,t2),C.getState().setCurrentSession(e2,i2.directory)';
 const patchedImport = 'yp as de,Rl as kbTabs}from"./useProjectsStore-Bzj04sjB.js";';
 const patchedCall = 'tn(e2,t2),kbTabs.getState().pinTab(e2),C.getState().setCurrentSession(e2,i2.directory)';
+
+const oldPluginChunk = 'PluginPane-BX1wjABU.js';
+const pluginImportNeedle = 'xf as un}from"./useProjectsStore-Bzj04sjB.js";';
+const pluginImportPatched = 'xf as un,Rl as kbTabs,_l as kbCloseTab}from"./useProjectsStore-Bzj04sjB.js";';
+const pluginHandlerNeedle = 'let oe2=re.safeParse(f4.data);if(!oe2.success){let e4=dr(f4.data);e4&&Y2(e4);return}';
+const pluginHandlerPatched = [
+  'if(f4.data&&typeof f4.data===`object`&&f4.data.channel===`openchamber.sdk`&&f4.data.type===`kb-close-session-tab`){',
+  'if(!c3&&H()===l3&&!(a2&&!a2.isActive())&&!(ra2.current&&!ra2.current())&&G2.current===`kanban-board`){',
+  'let kbSid=f4.data.payload&&f4.data.payload.sessionId;',
+  'if(typeof kbSid===`string`&&kbSid.length>0&&kbSid.length<=1024){',
+  'let kbState=kbTabs.getState();kbState.tabIds.includes(kbSid)?kbCloseTab(kbSid):kbState.removeTabs([kbSid])',
+  '}}return}',
+  pluginHandlerNeedle,
+].join('');
 
 type PatchManifest = { generated?: string[] };
 
@@ -78,17 +99,35 @@ if (fs.existsSync(manifestPath)) fs.rmSync(manifestPath, { force: true });
 if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
 
 const chunkPath = path.join(assetsDir, oldChunk);
+const pluginChunkPath = path.join(assetsDir, oldPluginChunk);
 if (!fs.existsSync(chunkPath)) {
   console.error(`OpenChamber chunk not found: ${chunkPath}`);
   process.exit(1);
 }
+if (!fs.existsSync(pluginChunkPath)) {
+  console.error(`OpenChamber plugin host chunk not found: ${pluginChunkPath}`);
+  process.exit(1);
+}
 const originalChunk = fs.readFileSync(chunkPath, 'utf8');
-if (originalChunk.includes(patchedCall) && originalChunk.includes(patchedImport)) {
-  console.log('Already patched (no original chunk to patch). Nothing to do.');
+const originalPluginChunk = fs.readFileSync(pluginChunkPath, 'utf8');
+if (
+  originalChunk.includes(patchedCall)
+  && originalChunk.includes(patchedImport)
+  && originalPluginChunk.includes(pluginImportPatched)
+  && originalPluginChunk.includes(pluginHandlerPatched)
+) {
+  console.log('Already patched (no original chunks to patch). Nothing to do.');
   process.exit(0);
 }
 if (originalChunk.split(importNeedle).length !== 2 || originalChunk.split(callNeedle).length !== 2) {
-  console.error('OpenChamber build does not match the 2.12.1 patch anchors; not patching.');
+  console.error('OpenChamber build does not match the 2.12.1 workspace patch anchors; not patching.');
+  process.exit(1);
+}
+if (
+  originalPluginChunk.split(pluginImportNeedle).length !== 2
+  || originalPluginChunk.split(pluginHandlerNeedle).length !== 2
+) {
+  console.error('OpenChamber build does not match the 2.12.1 plugin host patch anchors; not patching.');
   process.exit(1);
 }
 
@@ -111,7 +150,10 @@ const textByFile = new Map<string, string>(allFiles.map((file) => [file, fs.read
 const findFile = new Map<string, string>(jsFiles.map((file) => [basenameOf(file), file]));
 
 // 1. Build the transitive rename map. Any JS file whose text must change gets a new filename.
-const mapping = new Map<string, string>([[oldChunk, 'workspace-C4oAqidg-kb.js']]);
+const mapping = new Map<string, string>([
+  [oldChunk, 'workspace-C4oAqidg-kb.js'],
+  [oldPluginChunk, 'PluginPane-BX1wjABU-kb.js'],
+]);
 const usedNames = new Set<string>(mapping.values());
 for (;;) {
   let added = 0;
@@ -144,6 +186,16 @@ const replaceAll = (text: string, replacements: Map<string, string>): string => 
   return out;
 };
 
+const patchChunkText = (oldName: string, text: string): string => {
+  if (oldName === oldChunk) {
+    return text.replace(importNeedle, patchedImport).replace(callNeedle, patchedCall);
+  }
+  if (oldName === oldPluginChunk) {
+    return text.replace(pluginImportNeedle, pluginImportPatched).replace(pluginHandlerNeedle, pluginHandlerPatched);
+  }
+  return text;
+};
+
 // 2. Back up every file we are about to touch, then write the patched tree.
 const backupOf = (file: string): void => {
   const rel = relOf(file);
@@ -163,9 +215,7 @@ for (const [oldName, newName] of mapping) {
   const newPath = path.join(path.dirname(oldPath), newName);
   backupOf(oldPath);
   const originalText = textByFile.get(oldPath) ?? '';
-  const patchedText = oldName === oldChunk
-    ? originalText.replace(importNeedle, patchedImport).replace(callNeedle, patchedCall)
-    : originalText;
+  const patchedText = patchChunkText(oldName, originalText);
   fs.writeFileSync(newPath, replaceAll(patchedText, mapping), 'utf8');
   fs.unlinkSync(oldPath);
   generated.push(relOf(newPath));
@@ -205,6 +255,6 @@ if (problems.length > 0) {
 
 fs.mkdirSync(stateDir, { recursive: true });
 fs.writeFileSync(manifestPath, JSON.stringify({ generated }, null, 2));
-console.log(`Patched ${relOf(chunkPath)} and rewrote ${mapping.size - 1} dependent modules (${mapping.size} renamed JS files).`);
+console.log(`Patched ${relOf(chunkPath)} and ${relOf(pluginChunkPath)} and rewrote ${mapping.size - 2} dependent modules (${mapping.size} renamed JS files).`);
 console.log('Updated HTML entries:', htmlFiles.map(relOf).join(', '));
 console.log('Done. Reload the OpenChamber window (Ctrl+R) or restart OpenChamber.');

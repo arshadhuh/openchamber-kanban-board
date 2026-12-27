@@ -32,7 +32,7 @@ This is the feature that let me drop the sidebar. The board is not a separate to
 | Direction | What happens | Why it helps |
 | --- | --- | --- |
 | **OpenChamber → Board** | Sessions in **In work** appear automatically: busy → **In Progress**, waiting → **Review · Needs input**, idle → **Review · Finished**. Sessions marked done → **Done**. Session renames — manual or **Rename with AI** — update the linked card title. Reopening a done session moves its card back; archiving or deleting an auto-imported session removes its card. | Every active and finished session across all projects lands in one place. You never lose track of work you started elsewhere. |
-| **Board → OpenChamber** | Dragging **Ready → In Progress** starts a session. Dragging **Review → Done** marks the session done in OpenChamber's In work list. Editing a linked card's title renames its session. A **Needs input** card marks the session in the sidebar. Live turn events move cards between In Progress and Review. | You steer work from the board while OpenChamber stays in sync. The sidebar becomes optional. |
+| **Board → OpenChamber** | Dragging **Ready → In Progress** starts a session. Dragging **Review → Done** marks the session done in OpenChamber's In work list and closes its session tab when the local host patch is installed. Editing a linked card's title renames its session. A **Needs input** card marks the session in the sidebar. Live turn events move cards between In Progress and Review. | You steer work from the board while OpenChamber stays in sync. The sidebar becomes optional. |
 
 **What it means day to day:** start a session in OpenChamber and it shows up on the board. Start from a card and it becomes a real session. Mark a card Done and it leaves OpenChamber's In work list. One workflow, no duplicate tracking.
 
@@ -56,7 +56,7 @@ No build step, no API keys, no extra setup. The extension uses your existing Ope
 2. **Shape it in Ready.** Add the title, prompt, project, agent, model, and thinking level. Drag it to Ready when it is clear.
 3. **Start work.** Drag Ready → In Progress. OpenChamber creates the session and runs it.
 4. **Respond when needed.** The card jumps to **Review · Needs input** when the agent asks a question or needs permission.
-5. **Finish.** Drag Review → Done. The session is marked done in OpenChamber too.
+5. **Finish.** Drag Review → Done. The session is marked done in OpenChamber too, and its session tab closes with the local host patch.
 
 ## See it in action
 
@@ -93,6 +93,7 @@ There is no files, network, notifications, transcript, or answer-reading permiss
 **Stable · desktop-first · MIT licensed · OpenChamber 2.12+**
 
 - Sidebar sync, title sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error or stay pending; the board keeps working. Adding a project opens your system's folder picker (on Linux it uses `zenity` or `kdialog`).
+- Pinning extension-opened sessions into separate tabs and closing a session tab on Review → Done use a local OpenChamber host patch (`scripts/patch-openchamber-newtab.ts`). Without it, the board still works; opening a session may reuse the preview tab and a Done card's tab stays open.
 - Card order is fixed within a row; drag moves cards between columns. No search, filters, auto-retry, or card-face action buttons in this version.
 - Full architecture, API reference, storage schema, and contributor notes live in [AGENTS.md](AGENTS.md).
 
@@ -112,7 +113,7 @@ Yes. Every card carries its own project chip (**Chats** or any added project). C
 
 ### Does moving a card to Done delete my session?
 
-No. Done marks the linked session as done in OpenChamber's In work list. Deleting a card never deletes the session either.
+No. Done marks the linked session as done in OpenChamber's In work list and closes its session tab when the local host patch is installed. Deleting a card never deletes the session either.
 
 ### Does two-way sync change my prompts or transcripts?
 
