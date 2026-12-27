@@ -197,6 +197,10 @@ function previewModelLabel(model: ModelRef | null, variant: string | null): stri
   const full = model ? model.modelID : defaultModelText();
   const segments = full.split('/');
   const short = segments[segments.length - 1]?.trim() || full;
+  if (!model && !variant?.trim()) {
+    const defaultVariant = board.defaults.variant?.trim();
+    return defaultVariant ? `${short} / ${defaultVariant}` : short;
+  }
   return `${short} / ${variantLabel(variant)}`;
 }
 
@@ -281,8 +285,6 @@ let pointerDrag: PointerDragState | null = null;
 type Shell = {
   noticesEl: HTMLDivElement;
   boardHost: HTMLDivElement;
-  countEl: HTMLSpanElement;
-  newCardBtn: HTMLButtonElement;
 };
 
 let shell: Shell | null = null;
@@ -779,26 +781,20 @@ async function retryInitialLoad(): Promise<void> {
 
 function mountShell(): void {
   clear(root!);
-  const countEl = h('span', { class: 'board-count', text: 'Loading…' });
-  const newCardBtn = h(
-    'button',
-    { class: 'btn btn-primary', type: 'button', onClick: () => void handleNewCardClick() },
-    icon('plus', 14),
-    h('span', { text: 'New card' }),
-  );
   const noticesEl = h('div', { class: 'notices', id: 'notices', 'aria-live': 'polite' });
   const boardHost = h('div', { class: 'board-host' });
-  const topbar = h('header', { class: 'topbar' }, newCardBtn, countEl);
-  const app = h('div', { class: 'app' }, topbar, noticesEl, boardHost);
+  const app = h('div', { class: 'app' }, noticesEl, boardHost);
   root!.append(app);
-  shell = { noticesEl, boardHost, countEl, newCardBtn };
+  shell = { noticesEl, boardHost };
 }
 
-function renderHeader(): void {
+function syncNewCardButtons(): void {
   if (!shell) return;
-  const cards = board.state?.cards;
-  shell.countEl.textContent = cards ? `${cards.length} ${cards.length === 1 ? 'card' : 'cards'}` : '…';
-  shell.newCardBtn.disabled = !canWrite() || newCardBusy;
+  const disabled = !canWrite() || newCardBusy;
+  shell.boardHost.querySelectorAll<HTMLButtonElement>('button[data-new-card]').forEach((button) => {
+    button.disabled = disabled;
+    button.setAttribute('aria-busy', newCardBusy ? 'true' : 'false');
+  });
 }
 
 type NoticeAction = {
@@ -957,7 +953,6 @@ function renderNotices(): void {
 // ---------------------------------------------------------------------------
 
 function renderAll(): void {
-  renderHeader();
   renderNotices();
   renderBoard();
 }
@@ -1193,6 +1188,41 @@ function cancelPointerDrag(): void {
   }
 }
 
+const COLUMN_STAGE_ICONS: Record<Column, IconName> = {
+  draft: 'edit',
+  ready: 'listChecks',
+  'in-progress': 'activity',
+  review: 'eye',
+  done: 'circleCheck',
+};
+
+function updateLaneScrollFade(body: HTMLElement): void {
+  const max = body.scrollWidth - body.clientWidth;
+  body.classList.toggle('fade-right', max > 2 && body.scrollLeft < max - 2);
+  body.classList.toggle('fade-left', max > 2 && body.scrollLeft > 2);
+}
+
+function updateAllLaneScrollFades(): void {
+  shell?.boardHost.querySelectorAll<HTMLElement>('.column-body').forEach(updateLaneScrollFade);
+}
+
+function newCardButton(className: string, withLabel: boolean): HTMLButtonElement {
+  return h(
+    'button',
+    {
+      class: className,
+      type: 'button',
+      disabled: !canWrite() || newCardBusy,
+      'aria-label': withLabel ? undefined : 'New card',
+      title: withLabel ? undefined : 'New card',
+      'data-new-card': 'true',
+      onClick: () => void handleNewCardClick(),
+    },
+    icon('plus', 12),
+    withLabel ? h('span', { text: 'New card' }) : null,
+  );
+}
+
 function renderBoard(): void {
   if (!shell) return;
   closeActiveMenu();
@@ -1221,6 +1251,7 @@ function renderBoard(): void {
     grid.append(renderColumn(column, cards));
   }
   shell.boardHost.append(grid);
+  updateAllLaneScrollFades();
 }
 
 function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
@@ -1236,23 +1267,25 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
     event.preventDefault();
     body.scrollLeft += event.deltaY;
   }, { passive: false });
+  body.addEventListener('scroll', () => updateLaneScrollFade(body), { passive: true });
   if (cards.length === 0) {
     if (column === 'draft') {
-      body.append(
-        h(
-          'div',
-          { class: 'column-empty' },
-          h(
-            'button',
-            { class: 'btn btn-sm btn-secondary', type: 'button', disabled: !canWrite() || newCardBusy, onClick: () => void handleNewCardClick() },
-            icon('plus', 12),
-            h('span', { text: 'New card' }),
-          ),
-        ),
-      );
+      body.append(h('div', { class: 'column-empty' }, newCardButton('btn btn-sm btn-primary', true)));
     }
   } else {
     for (const card of cards) body.append(renderCard(card));
+  }
+  const headerChildren: Array<Node | null> = [
+    h('span', { class: 'column-stage', 'aria-hidden': 'true' }, icon(COLUMN_STAGE_ICONS[column], 12)),
+    h('h2', { class: 'column-title', text: label }),
+    h('span', {
+      class: 'column-count',
+      text: String(cards.length),
+      'aria-label': `${cards.length} ${cards.length === 1 ? 'card' : 'cards'}`,
+    }),
+  ];
+  if (column === 'draft' && cards.length > 0) {
+    headerChildren.push(newCardButton('column-add', false));
   }
   const section = h(
     'section',
@@ -1261,13 +1294,7 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
       'data-column': column,
       'aria-label': `${label}, ${cards.length} ${cards.length === 1 ? 'card' : 'cards'}`,
     },
-    h(
-      'header',
-      { class: 'column-head' },
-      h('span', { class: 'column-dot', 'aria-hidden': 'true' }),
-      h('h2', { class: 'column-title', text: label }),
-      h('span', { class: 'column-count', text: String(cards.length), 'aria-label': `${cards.length} cards` }),
-    ),
+    h('header', { class: 'column-head' }, ...headerChildren),
     body,
   );
   return section;
@@ -1359,23 +1386,7 @@ function renderCard(card: KanbanCard): HTMLElement {
     text: card.title.trim() || 'Untitled card',
   });
 
-  const chipRow = h('div', { class: 'chip-row' }, renderProjectChip(card, busy));
-  const attachmentCount = card.attachments?.length ?? 0;
-  if (attachmentCount > 0) {
-    chipRow.append(
-      h(
-        'span',
-        {
-          class: 'chip card-attachment-chip',
-          title: (card.attachments ?? []).map((attachment) => attachment.filename).join(', '),
-        },
-        icon('attachment', 11),
-        h('span', { class: 'chip-label', text: `${attachmentCount} ${attachmentCount === 1 ? 'file' : 'files'}` }),
-      ),
-    );
-  }
-
-  const parts: Array<Node | null> = [title, chipRow];
+  const parts: Array<Node | null> = [title];
 
   if (card.column === 'draft') {
     const promptText = card.prompt.trim();
@@ -1409,38 +1420,78 @@ function renderCard(card: KanbanCard): HTMLElement {
     parts.push(h('p', { class: 'card-error-text', text: attempt.error }));
   }
 
-  const agentText = agentLabel(card.agent);
-  const metaItems: Node[] = [];
+  const chipRow = h('div', { class: 'chip-row' }, renderProjectChip(card, busy));
+  const attachmentCount = card.attachments?.length ?? 0;
+  if (attachmentCount > 0) {
+    const fileWord = attachmentCount === 1 ? 'file' : 'files';
+    chipRow.append(
+      h(
+        'span',
+        {
+          class: 'chip card-attachment-chip',
+          title: `${attachmentCount} ${fileWord}: ${(card.attachments ?? []).map((attachment) => attachment.filename).join(', ')}`,
+        },
+        icon('attachment', 12),
+        h('span', { class: 'chip-label', text: String(attachmentCount) }),
+        h('span', { class: 'sr-only', text: ` ${fileWord}` }),
+      ),
+    );
+  }
+  parts.push(chipRow);
+
+  const meta = h('dl', { class: 'card-meta' });
   if (card.column === 'draft' || card.column === 'ready') {
     const modelText = previewModelLabel(card.model, card.variant);
     const fullModelText = modelLabel(card.model, card.variant);
     const modelOverridden = Boolean(card.model || card.variant);
-    metaItems.push(
-      h('dt', { text: 'Model:' }),
-      h('dd', {
-        class: modelOverridden ? 'is-override' : '',
-        text: modelText,
-        title: modelOverridden ? fullModelText : `OpenChamber default: ${fullModelText}`,
-      }),
+    meta.append(
+      h(
+        'div',
+        { class: 'card-meta-row' },
+        h('dt', { class: 'card-meta-label', text: 'Model' }),
+        h('dd', {
+          class: `card-meta-value${modelOverridden ? ' is-override' : ''}`,
+          text: modelText,
+          title: modelOverridden ? `Model: ${fullModelText}` : `OpenChamber default: ${fullModelText}`,
+        }),
+      ),
     );
   }
-  metaItems.push(
-    h('dt', { text: 'Agent:' }),
-    h('dd', {
-      text: agentText,
-      title: card.agent ? agentText : `OpenChamber default: ${agentText}`,
-    }),
+  const agentText = agentLabel(card.agent);
+  meta.append(
+    h(
+      'div',
+      { class: 'card-meta-row' },
+      h('dt', { class: 'card-meta-label', text: 'Agent' }),
+      h('dd', {
+        class: 'card-meta-value',
+        text: agentText,
+        title: card.agent ? `Agent: ${agentText}` : `OpenChamber default agent: ${agentText}`,
+      }),
+    ),
   );
-  parts.push(h('dl', { class: 'card-meta' }, ...metaItems));
+  parts.push(meta);
 
+  // Clicking a linked In Progress, Review, or Done card opens its OpenChamber
+  // session directly. Draft/Ready cards and unlinked cards open the editor
+  // modal, which holds the card-level actions (Open session, Retry start,
+  // Delete). Cards are moved by dragging them onto valid target sections.
+  const opensLinkedSession =
+    card.column !== 'draft' && card.column !== 'ready' && Boolean(card.linkedSessionId);
   const endLabel = card.doneAt !== null ? 'Done' : card.linkedAt !== null ? 'Started' : 'Updated';
   const endTime = card.doneAt ?? card.linkedAt ?? card.updatedAt;
   parts.push(
     h(
       'div',
-      { class: 'card-times' },
-      h('span', { text: `Created ${formatRelative(card.createdAt)}`, title: formatFull(card.createdAt) }),
-      h('span', { text: `${endLabel} ${formatRelative(endTime)}`, title: formatFull(endTime) }),
+      { class: 'card-foot' },
+      h('span', {
+        class: 'card-time',
+        text: `${endLabel} ${formatRelative(endTime)}`,
+        title: `Created ${formatFull(card.createdAt)} · ${endLabel} ${formatFull(endTime)}`,
+      }),
+      opensLinkedSession
+        ? h('span', { class: 'card-open-hint', title: 'Opens session', 'aria-hidden': 'true' }, icon('arrowUpRight', 11))
+        : null,
     ),
   );
 
@@ -1469,12 +1520,6 @@ function renderCard(card: KanbanCard): HTMLElement {
     );
   }
 
-  // Clicking a linked In Progress, Review, or Done card opens its OpenChamber
-  // session directly. Draft/Ready cards and unlinked cards open the editor
-  // modal, which holds the card-level actions (Open session, Retry start,
-  // Delete). Cards are moved by dragging them onto valid target sections.
-  const opensLinkedSession =
-    card.column !== 'draft' && card.column !== 'ready' && Boolean(card.linkedSessionId);
   const cardAction = busy
     ? null
     : opensLinkedSession
@@ -1482,11 +1527,17 @@ function renderCard(card: KanbanCard): HTMLElement {
       : () => openEditorForEdit(card.id);
   const moveTargets = busy ? [] : manualMoveTargets(card);
   const draggable = moveTargets.length > 0;
+  const alertClass =
+    (card.column === 'review' && card.reviewReason === 'needs-input') || attempt?.state === 'interrupted'
+      ? ' is-alert is-alert-warning'
+      : (card.column === 'review' && card.reviewReason === 'failed') || attempt?.state === 'failed'
+        ? ' is-alert is-alert-error'
+        : '';
 
   return h(
     'article',
     {
-      class: `card${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
+      class: `card${alertClass}${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
       'data-card-id': card.id,
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
@@ -1630,12 +1681,12 @@ function handleOpenSession(card: KanbanCard): Promise<void> {
 async function handleNewCardClick(): Promise<void> {
   if (newCardBusy || !canWrite()) return;
   newCardBusy = true;
-  renderHeader();
+  syncNewCardButtons();
   try {
     await ensureProjectsLoaded();
   } finally {
     newCardBusy = false;
-    renderHeader();
+    syncNewCardButtons();
   }
   if (!canWrite()) return;
   openNewCardEditor();
@@ -4430,6 +4481,7 @@ host.onReady((ctx) => {
   if (mounted) return;
   mounted = true;
   mountShell();
+  window.addEventListener('resize', updateAllLaneScrollFades);
   renderAll();
   void (async () => {
     void setupProjectsSubscription();
