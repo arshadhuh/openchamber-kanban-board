@@ -1314,8 +1314,7 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
         h(
           'div',
           { class: 'drop-rail drop-rail-draft' },
-          newCardButton('btn btn-sm btn-primary', true),
-          h('span', { class: 'drop-rail-hint', text: 'or drop a card here' }),
+          newCardButton('btn btn-sm btn-ghost drop-rail-new', true),
         ),
       );
     } else {
@@ -2584,6 +2583,7 @@ function openEditorOverlay(): void {
     id: 'kb-prompt',
     rows: 7,
     maxLength: PROMPT_MAX,
+    'aria-label': 'Prompt',
     placeholder: 'Describe the task, context, and what done looks like…',
     readOnly: !promptEditable,
     spellcheck: true,
@@ -2676,7 +2676,6 @@ function openEditorOverlay(): void {
     h(
       'div',
       { class: 'field prompt-field' },
-      h('label', { class: 'field-label', htmlFor: 'kb-prompt', text: 'Prompt' }),
       composer,
       makeError('prompt'),
       makeError('attachments'),

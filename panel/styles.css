@@ -431,6 +431,17 @@ body.is-card-dragging * {
   padding: 4px 10px;
 }
 
+.btn-ghost.drop-rail-new {
+  color: color-mix(in srgb, var(--kb-fg) 72%, var(--kb-muted));
+  font-weight: 600;
+  letter-spacing: 0.005em;
+}
+
+.btn-ghost.drop-rail-new:hover:not(:disabled) {
+  background: var(--kb-hover);
+  color: var(--kb-fg);
+}
+
 /* Empty board — Flowline (replaces all five lanes while there are no cards) */
 
 .board-empty {
@@ -1700,7 +1711,7 @@ button.chip.chip-invalid:hover:not(:disabled) {
   color: var(--kb-muted);
   font-size: 0.625rem;
   font-weight: 650;
-  letter-spacing: 0.075em;
+  letter-spacing: 0.06em;
   line-height: 1;
   text-transform: uppercase;
   white-space: nowrap;
@@ -1804,11 +1815,7 @@ button.chip.chip-invalid:hover:not(:disabled) {
 
 .editor-dialog .prompt-field {
   gap: 6px;
-}
-
-.editor-dialog .prompt-field > .field-label {
-  font-size: 0.75rem;
-  line-height: 1.25;
+  padding-top: 2px;
 }
 
 .editor-dialog .composer {
@@ -1946,7 +1953,7 @@ button.chip.chip-invalid:hover:not(:disabled) {
 
 .editor-dialog .config-row {
   display: grid;
-  grid-template-columns: minmax(110px, 0.78fr) minmax(228px, 2.02fr) minmax(112px, 0.85fr);
+  grid-template-columns: minmax(102px, 0.9fr) minmax(0, 2.6fr) minmax(118px, 1.06fr);
   align-items: start;
   gap: 0;
 }
@@ -2009,7 +2016,7 @@ button.chip.chip-invalid:hover:not(:disabled) {
   justify-content: space-between;
   width: 100%;
   height: 100%;
-  padding: 7px 10px 8px;
+  padding: 7px 8px 8px;
   border: 0;
   border-radius: inherit;
   appearance: none;
@@ -2032,23 +2039,26 @@ button.chip.chip-invalid:hover:not(:disabled) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
 .editor-dialog .config-badge {
   flex: none;
-  padding: 1.5px 5px;
+  padding: 1px 4px;
   border: 1px solid color-mix(in srgb, var(--kb-border) 88%, transparent);
   border-radius: 999px;
   background: var(--kb-subtle);
   color: var(--kb-muted);
   font-size: 0.5625rem;
   font-weight: 600;
-  letter-spacing: 0.055em;
-  line-height: 1.2;
-  text-transform: uppercase;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
   white-space: nowrap;
+}
+
+.editor-dialog .config-badge::before {
+  display: none;
 }
 
 .editor-dialog .config-cell .value {
@@ -2089,9 +2099,9 @@ button.chip.chip-invalid:hover:not(:disabled) {
 
 .editor-dialog .model-value {
   font-family: var(--kb-mono);
-  font-size: 0.6875rem;
+  font-size: 0.65625rem;
   font-weight: 500;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 .editor-dialog .model-provider {
@@ -2327,7 +2337,7 @@ button.chip.chip-invalid:hover:not(:disabled) {
 /* Narrow panels                                                             */
 /* ------------------------------------------------------------------------- */
 
-@media (max-width: 520px) {
+@media (max-width: 580px) {
   .editor-dialog .config-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
