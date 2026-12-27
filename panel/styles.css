@@ -405,13 +405,7 @@ body.is-card-dragging * {
   user-select: none !important;
 }
 
-/* Sparse lanes: a lone card fills the lane; empty lanes show a slim drop slot */
-
-.column-body.is-solo > .card {
-  flex: 1 1 100%;
-  width: 100%;
-  max-width: 560px;
-}
+/* Empty lanes show a slim drop slot */
 
 .drop-rail {
   flex: 1 1 auto;
@@ -598,10 +592,6 @@ body.is-card-dragging * {
   box-shadow: 0 1px 2px rgb(0 0 0 / 0.16);
   user-select: none;
   transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease, background-color 0.15s ease;
-}
-
-.card.is-wide {
-  padding: 11px 13px 10px;
 }
 
 .card:hover {
@@ -914,14 +904,6 @@ button.chip.chip-invalid:hover:not(:disabled) {
   align-items: baseline;
   gap: 7px;
   min-width: 0;
-}
-
-@media (min-width: 400px) {
-  .card.is-wide .card-meta {
-    display: grid;
-    grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
-    column-gap: 14px;
-  }
 }
 
 .card-meta-label {

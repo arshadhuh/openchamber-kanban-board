@@ -1322,9 +1322,7 @@ function renderColumn(column: Column, cards: KanbanCard[]): HTMLElement {
       body.append(h('div', { class: 'drop-rail', text: 'Drop a card here' }));
     }
   } else {
-    const solo = cards.length === 1;
-    if (solo) body.classList.add('is-solo');
-    for (const card of cards) body.append(renderCard(card, solo));
+    for (const card of cards) body.append(renderCard(card));
   }
   const headerChildren: Array<Node | null> = [
     h('span', { class: 'column-stage', 'aria-hidden': 'true' }, icon(COLUMN_STAGE_ICONS[column], 12)),
@@ -1428,7 +1426,7 @@ function renderProjectChip(card: KanbanCard, disabled: boolean): HTMLElement {
   return button;
 }
 
-function renderCard(card: KanbanCard, wide = false): HTMLElement {
+function renderCard(card: KanbanCard): HTMLElement {
   const busy = isCardPending(card.id) || Boolean(board.storageError);
   const attempt = card.startAttempt;
 
@@ -1588,7 +1586,7 @@ function renderCard(card: KanbanCard, wide = false): HTMLElement {
   return h(
     'article',
     {
-      class: `card${wide ? ' is-wide' : ''}${alertClass}${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
+      class: `card${alertClass}${cardAction ? ' is-clickable' : ''}${draggable ? ' is-draggable' : ''}`,
       'data-card-id': card.id,
       'data-column': card.column,
       tabIndex: cardAction ? 0 : undefined,
