@@ -12,8 +12,10 @@ import {
   type SyncedSession,
 } from '../src/shared/domain.ts';
 import {
+  mapOpenChamberSessionTitles,
   mapOpenChamberSessions,
   parseOpenChamberSyncConfig,
+  readOpenChamberSessionSync,
   readOpenChamberSyncedSessions,
 } from '../src/service/sessions.ts';
 
@@ -130,6 +132,25 @@ describe('OpenChamber session mapping', () => {
     expect(byId.get('ses_other')?.project.id.startsWith('path_')).toBe(true);
     expect(byId.get('ses_other')?.project.label).toBe('repo');
   });
+
+  test('collects titles for every session, even when sidebar state skips it', () => {
+    const titles = mapOpenChamberSessionTitles([
+      rawSession({ id: 'ses_work', title: '  Work title  ', metadata: { openchamber: { work: { state: 'open' } } } }),
+      rawSession({ id: 'ses_no_work', title: 'No work title', metadata: { openchamber: {} } }),
+      rawSession({ id: 'ses_chat', title: 'Chat title', location: { directory: 'C:/oc/chats/day/session-x' } }),
+      rawSession({ id: 'ses_archived', title: 'Archived title', time: { created: 1, updated: 2, archived: 3 } }),
+      rawSession({ id: 'ses_blank', title: '   ' }),
+      rawSession({ id: '' }),
+      rawSession({ id: 'ses_work', title: 'Duplicate ignored' }),
+    ]);
+    expect(titles.get('ses_work')).toBe('Work title');
+    expect(titles.get('ses_no_work')).toBe('No work title');
+    expect(titles.get('ses_chat')).toBe('Chat title');
+    expect(titles.get('ses_archived')).toBe('Archived title');
+    expect(titles.has('ses_blank')).toBe(false);
+    expect(titles.has('')).toBe(false);
+    expect(titles.size).toBe(4);
+  });
 });
 
 describe('OpenChamber session reader', () => {
@@ -146,13 +167,16 @@ describe('OpenChamber session reader', () => {
       if (url.pathname === '/api/session') {
         if (url.searchParams.get('cursor') === 'next-1') {
           res.end(JSON.stringify({
-            data: [rawSession({ id: 'ses_two', metadata: { openchamber: { work: { state: 'done', doneAt: 5 } } } })],
+            data: [
+              rawSession({ id: 'ses_two', title: 'Two title', metadata: { openchamber: { work: { state: 'done', doneAt: 5 } } } }),
+              rawSession({ id: 'ses_none', title: 'None title', metadata: { openchamber: {} } }),
+            ],
             cursor: {},
           }));
           return;
         }
         res.end(JSON.stringify({
-          data: [rawSession({ id: 'ses_one', metadata: { openchamber: { work: { state: 'open' } } } })],
+          data: [rawSession({ id: 'ses_one', title: 'One title', metadata: { openchamber: { work: { state: 'open' } } } })],
           cursor: { next: 'next-1' },
         }));
         return;
@@ -174,12 +198,18 @@ describe('OpenChamber session reader', () => {
       'utf8',
     );
     try {
-      const sessions = await readOpenChamberSyncedSessions({ settingsPath });
-      expect(sessions.map((session) => session.sessionId)).toEqual(['ses_one', 'ses_two']);
-      expect(sessions[0]!.project).toEqual({ id: 'path_sidebar', label: 'Sidebar' });
+      const sync = await readOpenChamberSessionSync({ settingsPath });
+      expect(sync.sessions.map((session) => session.sessionId)).toEqual(['ses_one', 'ses_two']);
+      expect(sync.sessions[0]!.project).toEqual({ id: 'path_sidebar', label: 'Sidebar' });
+      expect(sync.titles.get('ses_one')).toBe('One title');
+      expect(sync.titles.get('ses_two')).toBe('Two title');
+      expect(sync.titles.get('ses_none')).toBe('None title');
       expect(requests.some((url) => url.includes('limit=200'))).toBe(true);
       expect(requests.some((url) => url.includes('cursor=next-1'))).toBe(true);
       expect(requests).toContain('/api/project');
+
+      const sessions = await readOpenChamberSyncedSessions({ settingsPath });
+      expect(sessions.map((session) => session.sessionId)).toEqual(['ses_one', 'ses_two']);
     } finally {
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

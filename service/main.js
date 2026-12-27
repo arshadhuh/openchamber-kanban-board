@@ -1,4 +1,4 @@
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/scrollbar-style.js
+// node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
 :root {
@@ -57,11 +57,11 @@ function installGuestScrollbarActivity(doc) {
   }, { capture: true, passive: true });
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/manifest.js
+// node_modules/@openchamber/sdk/dist/manifest.js
 var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
 var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
 var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/session-events.js
+// node_modules/@openchamber/sdk/dist/session-events.js
 var GUEST_SESSION_EVENT_TYPES = [
   "turn-finished",
   "turn-failed",
@@ -146,7 +146,7 @@ var readSessionEventRequest = (body) => {
   }
   return request;
 };
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-host.js
+// node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 30000;
@@ -219,11 +219,11 @@ var createServiceHost = ({ env }) => {
     }
   };
 };
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/file-editor.js
+// node_modules/@openchamber/sdk/dist/file-editor.js
 var patternExpressions = new Map;
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/opencode-plugin.js
+// node_modules/@openchamber/sdk/dist/opencode-plugin.js
 var RESERVED_OPTION_KEYS = new Set(["prototype", "constructor"]);
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/contract.js
+// node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
 var HOST_REQUEST_ERROR_CODES = [
@@ -279,7 +279,7 @@ var HOST_PUSH_TYPES = new Set([
   "microphone-audio",
   "microphone-ended"
 ]);
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-providers.js
+// node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
   "browser.snapshot",
@@ -300,7 +300,7 @@ var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
 var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
-// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-surface.js
+// node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // src/service/app.ts
@@ -971,6 +971,12 @@ function importedTitle(value) {
     return "Untitled session";
   return trimmed.slice(0, TITLE_MAX);
 }
+function sessionCardTitle(value) {
+  const trimmed = typeof value === "string" ? value.trim() : "";
+  if (!trimmed)
+    return null;
+  return trimmed.slice(0, TITLE_MAX);
+}
 function importedProject(value) {
   try {
     return cleanProject(value);
@@ -1105,6 +1111,20 @@ function applySessionSync(state, sessions, ctx) {
     createdIds,
     removedIds
   };
+}
+function applySessionTitleSync(state, sessionTitles, now) {
+  const changedIds = [];
+  for (const card of state.cards) {
+    if (!card.linkedSessionId)
+      continue;
+    const title = sessionCardTitle(sessionTitles.get(card.linkedSessionId));
+    if (title === null || title === card.title)
+      continue;
+    card.title = title;
+    touch(card, now);
+    changedIds.push(card.id);
+  }
+  return { changed: changedIds.length > 0, cardIds: changedIds };
 }
 function fail(message) {
   throw new StateFileError(message);
@@ -2096,7 +2116,23 @@ async function fetchAllSessionItems(port, fetchImpl, timeoutMs) {
   }
   return items;
 }
-async function readOpenChamberSyncedSessions(options = {}) {
+function mapOpenChamberSessionTitles(items) {
+  const titles = new Map;
+  for (const raw of items) {
+    if (!isRecord(raw))
+      continue;
+    const sessionId = asTrimmedString(raw.id);
+    if (!sessionId)
+      continue;
+    const title = asTrimmedString(raw.title);
+    if (!title)
+      continue;
+    if (!titles.has(sessionId))
+      titles.set(sessionId, title);
+  }
+  return titles;
+}
+async function readOpenChamberSessionSync(options = {}) {
   const settingsPath = options.settingsPath ?? openChamberSettingsPath();
   const fetchImpl = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? 5000;
@@ -2116,7 +2152,42 @@ async function readOpenChamberSyncedSessions(options = {}) {
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
     fetchJson2(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null)
   ]);
-  return mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config);
+  return {
+    sessions: mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config),
+    titles: mapOpenChamberSessionTitles(items)
+  };
+}
+
+// src/service/titles.ts
+function createOpenChamberSessionRenamer(options = {}) {
+  const fetchImpl = options.fetch ?? fetch;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  return async ({ sessionId, directory, title }) => {
+    const port = await readOpenChamberLocalPort(options.settingsPath ?? openChamberSettingsPath());
+    if (port === null) {
+      throw new Error("OpenChamber desktop port is not available in settings.json.");
+    }
+    const headers = { "content-type": "application/json" };
+    if (directory)
+      headers["x-opencode-directory"] = encodeURIComponent(directory);
+    const url = `http://127.0.0.1:${port}/api/session/${encodeURIComponent(sessionId)}`;
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ title }),
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+    } catch (error) {
+      throw new Error(`OpenChamber's local API is unreachable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).trim().slice(0, 200);
+      throw new Error(`OpenChamber answered HTTP ${response.status}${detail ? `: ${detail}` : ""}`);
+    }
+    await response.text().catch(() => "");
+  };
 }
 
 // src/service/work.ts
@@ -2220,7 +2291,8 @@ class KanbanService {
   readAgents;
   readModels;
   markSessionWorkDone;
-  readSessions;
+  readSessionSync;
+  renameSessionTitle;
   attachmentStore;
   startAttachments;
   modelCatalogCache = null;
@@ -2230,6 +2302,7 @@ class KanbanService {
   modelCatalogFailureCooldownMs = 20000;
   markedSessions = new Set;
   workMarkedSessions = new Set;
+  pendingTitleRenames = new Map;
   lastSessionSyncError = null;
   effects = new Set;
   effectChain = Promise.resolve();
@@ -2245,7 +2318,21 @@ class KanbanService {
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.readModels = options.readModels ?? readOpenChamberModelCatalog;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
-    this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
+    this.renameSessionTitle = options.renameSessionTitle ?? createOpenChamberSessionRenamer();
+    if (options.readSessionSync) {
+      this.readSessionSync = options.readSessionSync;
+    } else if (options.readSessions) {
+      const readSessions = options.readSessions;
+      this.readSessionSync = async () => {
+        const sessions = await readSessions();
+        return {
+          sessions,
+          titles: new Map(sessions.map((session) => [session.sessionId, session.title]))
+        };
+      };
+    } else {
+      this.readSessionSync = readOpenChamberSessionSync;
+    }
     this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
     this.startAttachments = options.startAttachments ?? createOpenChamberAttachmentSessionStarter();
   }
@@ -2319,11 +2406,25 @@ class KanbanService {
   async patchCard(cardId, input) {
     const body = requireRecord(input, "card update");
     const { patch, expectedRevision } = patchFromBody(body);
-    const card = await this.mutate((draft) => {
-      const result = applyCardPatch(draft, cardId, patch, expectedRevision, this.now());
-      return { changed: result.changed, value: structuredClone(result.card) };
-    });
-    return { card };
+    const pending = { entry: null };
+    try {
+      const card = await this.mutate((draft) => {
+        const existing = draft.cards.find((entry) => entry.id === cardId);
+        const previousTitle = existing?.title ?? "";
+        const result = applyCardPatch(draft, cardId, patch, expectedRevision, this.now());
+        if (result.changed && result.card.title !== previousTitle && result.card.linkedSessionId) {
+          pending.entry = this.rememberTitleRename(result.card, result.card.title);
+        }
+        return { changed: result.changed, value: structuredClone(result.card) };
+      });
+      if (pending.entry)
+        this.enqueueTitleRename(pending.entry.sessionId);
+      return { card };
+    } catch (error) {
+      if (pending.entry)
+        this.forgetTitleRename(pending.entry);
+      throw error;
+    }
   }
   async addAttachment(cardId, input) {
     const filename = cleanAttachmentFilename(input.filename);
@@ -2466,6 +2567,11 @@ class KanbanService {
       const result = deleteCard(draft, cardId, expectedRevision);
       return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (removed.linkedSessionId) {
+      const pending = this.pendingTitleRenames.get(removed.linkedSessionId);
+      if (pending && pending.cardId === cardId)
+        this.pendingTitleRenames.delete(removed.linkedSessionId);
+    }
     if (removed.attachments && removed.attachments.length > 0) {
       await mapWithConcurrency(removed.attachments, 4, async (attachment) => {
         try {
@@ -2522,15 +2628,22 @@ class KanbanService {
       }
       return;
     }
+    const pending = { entry: null };
     try {
       await this.mutate((draft) => {
         const result = finishStartSuccess(draft, start.cardId, start.attemptId, started, this.now());
         if (!result.changed) {
           this.log(`Session ${started.sessionId} started for ${start.cardId}, but the card or attempt no longer exists; the card was not linked.`);
+        } else if (result.card && result.card.linkedSessionId && result.card.title !== start.title) {
+          pending.entry = this.rememberTitleRename(result.card, result.card.title);
         }
         return { changed: result.changed, value: result.changed };
       });
+      if (pending.entry)
+        this.enqueueTitleRename(pending.entry.sessionId);
     } catch (error) {
+      if (pending.entry)
+        this.forgetTitleRename(pending.entry);
       this.log(`Session ${started.sessionId} started for ${start.cardId}, but linking it failed: ${logError(error)}`);
     }
   }
@@ -2557,9 +2670,9 @@ class KanbanService {
       throw new KanbanError("STATE_UNREADABLE", this.store.storageError, 409);
     }
     const changedIds = new Set;
-    let syncedSessions = null;
+    let sessionSync = null;
     try {
-      syncedSessions = await this.readSessions();
+      sessionSync = await this.readSessionSync();
       this.lastSessionSyncError = null;
     } catch (error) {
       const message = describeError2(error);
@@ -2568,17 +2681,44 @@ class KanbanService {
         this.lastSessionSyncError = message;
       }
     }
-    if (syncedSessions !== null) {
-      const sessions = syncedSessions;
+    if (sessionSync !== null) {
+      const { sessions, titles } = sessionSync;
+      const now = this.now();
+      const retryRenameSessions = new Set;
       const syncOutcome = await this.store.mutate((draft) => {
         const applied = applySessionSync(draft, sessions, {
-          now: this.now(),
+          now,
           newId: () => this.newId()
         });
-        return { changed: applied.changed, value: applied };
+        const titlesForCards = new Map;
+        for (const [sessionId, title] of titles) {
+          const pending = this.pendingTitleRenames.get(sessionId);
+          if (pending) {
+            if (sessionCardTitle(title) === pending.title) {
+              this.forgetTitleRename(pending);
+            } else {
+              retryRenameSessions.add(sessionId);
+              continue;
+            }
+          }
+          titlesForCards.set(sessionId, title);
+        }
+        for (const sessionId of this.pendingTitleRenames.keys()) {
+          if (!titles.has(sessionId))
+            retryRenameSessions.add(sessionId);
+        }
+        const titleApplied = applySessionTitleSync(draft, titlesForCards, now);
+        return {
+          changed: applied.changed || titleApplied.changed,
+          value: { applied, titleApplied }
+        };
       });
-      for (const id of syncOutcome.value.changedIds)
+      for (const id of syncOutcome.value.applied.changedIds)
         changedIds.add(id);
+      for (const id of syncOutcome.value.titleApplied.cardIds)
+        changedIds.add(id);
+      for (const sessionId of retryRenameSessions)
+        this.enqueueTitleRename(sessionId);
       for (const session of sessions) {
         const sessionId = session.sessionId.trim();
         if (!sessionId)
@@ -2681,6 +2821,52 @@ class KanbanService {
           this.log(`Could not clear the sidebar mark for ${sessionId}: ${describeError2(error)}`);
         }
       }
+    }
+  }
+  rememberTitleRename(card, title) {
+    if (!card.linkedSessionId || !title)
+      return null;
+    const existing = this.pendingTitleRenames.get(card.linkedSessionId);
+    if (existing && existing.cardId === card.id && existing.title === title)
+      return existing;
+    const pending = {
+      cardId: card.id,
+      sessionId: card.linkedSessionId,
+      directory: card.linkedDirectory,
+      title
+    };
+    this.pendingTitleRenames.set(pending.sessionId, pending);
+    return pending;
+  }
+  forgetTitleRename(pending) {
+    if (this.pendingTitleRenames.get(pending.sessionId) === pending) {
+      this.pendingTitleRenames.delete(pending.sessionId);
+    }
+  }
+  enqueueTitleRename(sessionId) {
+    this.enqueueEffect(() => this.pushPendingTitleRename(sessionId));
+  }
+  async pushPendingTitleRename(sessionId) {
+    const pending = this.pendingTitleRenames.get(sessionId);
+    if (!pending)
+      return;
+    const card = this.store.getState().cards.find((entry) => entry.id === pending.cardId);
+    if (!card || card.linkedSessionId !== sessionId || card.title !== pending.title) {
+      this.forgetTitleRename(pending);
+      return;
+    }
+    try {
+      await this.renameSessionTitle({
+        sessionId,
+        directory: pending.directory ?? card.linkedDirectory,
+        title: pending.title
+      });
+      this.forgetTitleRename(pending);
+    } catch (error) {
+      const message = describeError2(error);
+      if (/\bHTTP (400|404)\b/.test(message))
+        this.forgetTitleRename(pending);
+      this.log(`Could not rename OpenChamber session ${sessionId}: ${message}`);
     }
   }
   async markDoneSessionWork(card) {

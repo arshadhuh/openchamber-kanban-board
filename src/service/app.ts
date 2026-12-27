@@ -10,6 +10,7 @@ import {
   applyReconcileResults,
   applySessionEvent,
   applySessionSync,
+  applySessionTitleSync,
   applyTransition,
   beginRetryStart,
   beginStart,
@@ -26,6 +27,7 @@ import {
   readExpectedRevision,
   removeCardAttachment,
   returnToReady,
+  sessionCardTitle,
   type Card,
   type CardAttachment,
   type KanbanState,
@@ -46,8 +48,15 @@ import {
   readOpenChamberModelCatalog,
   type OpenChamberModelCatalog,
 } from './models.ts';
-import { readOpenChamberSyncedSessions } from './sessions.ts';
+import {
+  readOpenChamberSessionSync,
+  type OpenChamberSessionSync,
+} from './sessions.ts';
 import { StateStore, type Mutation } from './store.ts';
+import {
+  createOpenChamberSessionRenamer,
+  type SessionTitleRenamer,
+} from './titles.ts';
 import { createOpenChamberWorkMarker, type SessionWorkMarker } from './work.ts';
 
 export const STATE_CHANGED_TOPIC = 'state-changed';
@@ -87,6 +96,13 @@ export type StartOutcome = {
   card: Card;
   attemptId: string;
   launch: () => void;
+};
+
+type PendingTitleRename = {
+  cardId: string;
+  sessionId: string;
+  directory: string | null;
+  title: string;
 };
 
 function describeError(error: unknown): string {
@@ -141,6 +157,8 @@ export type KanbanServiceOptions = {
   readModels?: () => Promise<OpenChamberModelCatalog>;
   markSessionWorkDone?: SessionWorkMarker;
   readSessions?: () => Promise<SyncedSession[]>;
+  readSessionSync?: () => Promise<OpenChamberSessionSync>;
+  renameSessionTitle?: SessionTitleRenamer;
   attachmentStore?: AttachmentStore;
   startAttachments?: AttachmentSessionStarter;
 };
@@ -155,7 +173,8 @@ export class KanbanService {
   private readonly readAgents: () => Promise<string[]>;
   private readonly readModels: () => Promise<OpenChamberModelCatalog>;
   private readonly markSessionWorkDone: SessionWorkMarker;
-  private readonly readSessions: () => Promise<SyncedSession[]>;
+  private readonly readSessionSync: () => Promise<OpenChamberSessionSync>;
+  private readonly renameSessionTitle: SessionTitleRenamer;
   private readonly attachmentStore: AttachmentStore;
   private readonly startAttachments: AttachmentSessionStarter;
 
@@ -166,6 +185,7 @@ export class KanbanService {
   private readonly modelCatalogFailureCooldownMs = 20_000;
   private readonly markedSessions = new Set<string>();
   private readonly workMarkedSessions = new Set<string>();
+  private readonly pendingTitleRenames = new Map<string, PendingTitleRename>();
   private lastSessionSyncError: string | null = null;
   private readonly effects = new Set<Promise<void>>();
   private effectChain: Promise<void> = Promise.resolve();
@@ -182,7 +202,21 @@ export class KanbanService {
     this.readAgents = options.readAgents ?? readOpenChamberAgents;
     this.readModels = options.readModels ?? readOpenChamberModelCatalog;
     this.markSessionWorkDone = options.markSessionWorkDone ?? createOpenChamberWorkMarker();
-    this.readSessions = options.readSessions ?? readOpenChamberSyncedSessions;
+    this.renameSessionTitle = options.renameSessionTitle ?? createOpenChamberSessionRenamer();
+    if (options.readSessionSync) {
+      this.readSessionSync = options.readSessionSync;
+    } else if (options.readSessions) {
+      const readSessions = options.readSessions;
+      this.readSessionSync = async () => {
+        const sessions = await readSessions();
+        return {
+          sessions,
+          titles: new Map(sessions.map((session) => [session.sessionId, session.title])),
+        };
+      };
+    } else {
+      this.readSessionSync = readOpenChamberSessionSync;
+    }
     this.attachmentStore = options.attachmentStore ?? new AttachmentStore(options.store.dataDir);
     this.startAttachments = options.startAttachments ?? createOpenChamberAttachmentSessionStarter();
   }
@@ -268,11 +302,23 @@ export class KanbanService {
   async patchCard(cardId: string, input: unknown): Promise<{ card: Card }> {
     const body = requireRecord(input, 'card update');
     const { patch, expectedRevision } = patchFromBody(body);
-    const card = await this.mutate((draft) => {
-      const result = applyCardPatch(draft, cardId, patch, expectedRevision, this.now());
-      return { changed: result.changed, value: structuredClone(result.card) };
-    });
-    return { card };
+    const pending: { entry: PendingTitleRename | null } = { entry: null };
+    try {
+      const card = await this.mutate((draft) => {
+        const existing = draft.cards.find((entry) => entry.id === cardId);
+        const previousTitle = existing?.title ?? '';
+        const result = applyCardPatch(draft, cardId, patch, expectedRevision, this.now());
+        if (result.changed && result.card.title !== previousTitle && result.card.linkedSessionId) {
+          pending.entry = this.rememberTitleRename(result.card, result.card.title);
+        }
+        return { changed: result.changed, value: structuredClone(result.card) };
+      });
+      if (pending.entry) this.enqueueTitleRename(pending.entry.sessionId);
+      return { card };
+    } catch (error) {
+      if (pending.entry) this.forgetTitleRename(pending.entry);
+      throw error;
+    }
   }
 
   async addAttachment(
@@ -450,6 +496,10 @@ export class KanbanService {
       const result = deleteCard(draft, cardId, expectedRevision);
       return { changed: result.changed, value: structuredClone(result.card) };
     });
+    if (removed.linkedSessionId) {
+      const pending = this.pendingTitleRenames.get(removed.linkedSessionId);
+      if (pending && pending.cardId === cardId) this.pendingTitleRenames.delete(removed.linkedSessionId);
+    }
     if (removed.attachments && removed.attachments.length > 0) {
       await mapWithConcurrency(removed.attachments, 4, async (attachment) => {
         try {
@@ -510,15 +560,22 @@ export class KanbanService {
       return;
     }
 
+    const pending: { entry: PendingTitleRename | null } = { entry: null };
     try {
       await this.mutate((draft) => {
         const result = finishStartSuccess(draft, start.cardId, start.attemptId, started, this.now());
         if (!result.changed) {
           this.log(`Session ${started.sessionId} started for ${start.cardId}, but the card or attempt no longer exists; the card was not linked.`);
+        } else if (result.card && result.card.linkedSessionId && result.card.title !== start.title) {
+          // The title was edited while the start was in flight. Push the latest
+          // card title so the new session does not overwrite it on the next sync.
+          pending.entry = this.rememberTitleRename(result.card, result.card.title);
         }
         return { changed: result.changed, value: result.changed };
       });
+      if (pending.entry) this.enqueueTitleRename(pending.entry.sessionId);
     } catch (error) {
+      if (pending.entry) this.forgetTitleRename(pending.entry);
       this.log(`Session ${started.sessionId} started for ${start.cardId}, but linking it failed: ${logError(error)}`);
     }
   }
@@ -550,9 +607,9 @@ export class KanbanService {
     }
 
     const changedIds = new Set<string>();
-    let syncedSessions: SyncedSession[] | null = null;
+    let sessionSync: OpenChamberSessionSync | null = null;
     try {
-      syncedSessions = await this.readSessions();
+      sessionSync = await this.readSessionSync();
       this.lastSessionSyncError = null;
     } catch (error) {
       const message = describeError(error);
@@ -562,16 +619,42 @@ export class KanbanService {
       }
     }
 
-    if (syncedSessions !== null) {
-      const sessions = syncedSessions;
+    if (sessionSync !== null) {
+      const { sessions, titles } = sessionSync;
+      const now = this.now();
+      const retryRenameSessions = new Set<string>();
       const syncOutcome = await this.store.mutate((draft) => {
         const applied = applySessionSync(draft, sessions, {
-          now: this.now(),
+          now,
           newId: () => this.newId(),
         });
-        return { changed: applied.changed, value: applied };
+        const titlesForCards = new Map<string, string>();
+        for (const [sessionId, title] of titles) {
+          const pending = this.pendingTitleRenames.get(sessionId);
+          if (pending) {
+            if (sessionCardTitle(title) === pending.title) {
+              this.forgetTitleRename(pending);
+            } else {
+              // A local card rename has not reached OpenChamber yet. Keep the
+              // card title and retry the push instead of reverting to stale data.
+              retryRenameSessions.add(sessionId);
+              continue;
+            }
+          }
+          titlesForCards.set(sessionId, title);
+        }
+        for (const sessionId of this.pendingTitleRenames.keys()) {
+          if (!titles.has(sessionId)) retryRenameSessions.add(sessionId);
+        }
+        const titleApplied = applySessionTitleSync(draft, titlesForCards, now);
+        return {
+          changed: applied.changed || titleApplied.changed,
+          value: { applied, titleApplied },
+        };
       });
-      for (const id of syncOutcome.value.changedIds) changedIds.add(id);
+      for (const id of syncOutcome.value.applied.changedIds) changedIds.add(id);
+      for (const id of syncOutcome.value.titleApplied.cardIds) changedIds.add(id);
+      for (const sessionId of retryRenameSessions) this.enqueueTitleRename(sessionId);
 
       for (const session of sessions) {
         const sessionId = session.sessionId.trim();
@@ -702,6 +785,52 @@ export class KanbanService {
           this.log(`Could not clear the sidebar mark for ${sessionId}: ${describeError(error)}`);
         }
       }
+    }
+  }
+
+  private rememberTitleRename(card: Card, title: string): PendingTitleRename | null {
+    if (!card.linkedSessionId || !title) return null;
+    const existing = this.pendingTitleRenames.get(card.linkedSessionId);
+    if (existing && existing.cardId === card.id && existing.title === title) return existing;
+    const pending: PendingTitleRename = {
+      cardId: card.id,
+      sessionId: card.linkedSessionId,
+      directory: card.linkedDirectory,
+      title,
+    };
+    this.pendingTitleRenames.set(pending.sessionId, pending);
+    return pending;
+  }
+
+  private forgetTitleRename(pending: PendingTitleRename): void {
+    if (this.pendingTitleRenames.get(pending.sessionId) === pending) {
+      this.pendingTitleRenames.delete(pending.sessionId);
+    }
+  }
+
+  private enqueueTitleRename(sessionId: string): void {
+    this.enqueueEffect(() => this.pushPendingTitleRename(sessionId));
+  }
+
+  private async pushPendingTitleRename(sessionId: string): Promise<void> {
+    const pending = this.pendingTitleRenames.get(sessionId);
+    if (!pending) return;
+    const card = this.store.getState().cards.find((entry) => entry.id === pending.cardId);
+    if (!card || card.linkedSessionId !== sessionId || card.title !== pending.title) {
+      this.forgetTitleRename(pending);
+      return;
+    }
+    try {
+      await this.renameSessionTitle({
+        sessionId,
+        directory: pending.directory ?? card.linkedDirectory,
+        title: pending.title,
+      });
+      this.forgetTitleRename(pending);
+    } catch (error) {
+      const message = describeError(error);
+      if (/\bHTTP (400|404)\b/.test(message)) this.forgetTitleRename(pending);
+      this.log(`Could not rename OpenChamber session ${sessionId}: ${message}`);
     }
   }
 

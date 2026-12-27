@@ -10,10 +10,12 @@ import {
   CHATS_SCOPE_ID,
   INTERRUPTED_START_MESSAGE,
   KanbanError,
+  TITLE_MAX,
   addCardAttachment,
   applyCardPatch,
   applyReconcileResults,
   applySessionEvent,
+  applySessionTitleSync,
   applyTransition,
   beginRetryStart,
   beginStart,
@@ -932,6 +934,81 @@ describe('Question-asked / permission-asked clearing rules via review move', () 
 
   test('readyProblems reports title, prompt, and project problems in order', () => {
     expect(readyProblems({ title: '', prompt: '', project: null }).map((problem) => problem.field)).toEqual(['title', 'prompt', 'project']);
+  });
+});
+
+describe('Session title sync', () => {
+  test('updates linked board-created and imported card titles from session titles', () => {
+    const { state, attemptId } = makeLinked('card_board', 'ses_board');
+    finishStartSuccess(state, 'card_board', attemptId, { sessionId: 'ses_board', directory: 'C:/mock' }, NOW + 2);
+    state.cards.push({
+      id: 'card_imported',
+      title: 'Old imported title',
+      prompt: '',
+      column: 'done',
+      project: DEMO_PROJECT,
+      model: null,
+      variant: null,
+      agent: null,
+      linkedSessionId: 'ses_imported',
+      linkedDirectory: 'C:/mock',
+      linkedAt: NOW,
+      reviewReason: null,
+      startAttempt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+      startedAt: NOW,
+      doneAt: NOW + 1,
+      revision: 3,
+      imported: true,
+    });
+    const boardBefore = state.cards[0]!;
+    const importedBefore = state.cards[1]!;
+    const boardRevision = boardBefore.revision;
+    const importedRevision = importedBefore.revision;
+
+    const result = applySessionTitleSync(
+      state,
+      new Map([
+        ['ses_board', '  AI renamed board  '],
+        ['ses_imported', 'AI renamed imported'],
+        ['ses_unlinked', 'Ignored title'],
+      ]),
+      NOW + 50,
+    );
+
+    expect(result).toEqual({ changed: true, cardIds: ['card_board', 'card_imported'] });
+    expect(boardBefore.title).toBe('AI renamed board');
+    expect(boardBefore.revision).toBe(boardRevision + 1);
+    expect(boardBefore.updatedAt).toBe(NOW + 50);
+    expect(importedBefore.title).toBe('AI renamed imported');
+    expect(importedBefore.prompt).toBe('');
+    expect(importedBefore.imported).toBe(true);
+    expect(importedBefore.revision).toBe(importedRevision + 1);
+    expect(importedBefore.updatedAt).toBe(NOW + 50);
+  });
+
+  test('ignores empty titles, truncates long titles, and is a no-op when unchanged', () => {
+    const { state, attemptId } = makeLinked('card_1', 'ses_1');
+    finishStartSuccess(state, 'card_1', attemptId, { sessionId: 'ses_1', directory: null }, NOW + 2);
+    const card = state.cards[0]!;
+    const originalRevision = card.revision;
+
+    expect(applySessionTitleSync(state, new Map([['ses_1', '   ']]), NOW + 3)).toEqual({
+      changed: false,
+      cardIds: [],
+    });
+    expect(applySessionTitleSync(state, new Map([['ses_1', card.title]]), NOW + 4)).toEqual({
+      changed: false,
+      cardIds: [],
+    });
+    expect(card.revision).toBe(originalRevision);
+
+    const longTitle = 'x'.repeat(TITLE_MAX + 25);
+    const changed = applySessionTitleSync(state, new Map([['ses_1', longTitle]]), NOW + 5);
+    expect(changed).toEqual({ changed: true, cardIds: ['card_1'] });
+    expect(card.title).toBe('x'.repeat(TITLE_MAX));
+    expect(card.revision).toBe(originalRevision + 1);
   });
 });
 

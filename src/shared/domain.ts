@@ -965,6 +965,13 @@ function importedTitle(value: string): string {
   return trimmed.slice(0, TITLE_MAX);
 }
 
+/** Normalizes a synced session title for a card, or null when the session has no title. */
+export function sessionCardTitle(value: unknown): string | null {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (!trimmed) return null;
+  return trimmed.slice(0, TITLE_MAX);
+}
+
 function importedProject(value: unknown): ProjectScope {
   try {
     return cleanProject(value);
@@ -1113,6 +1120,29 @@ export function applySessionSync(
     createdIds,
     removedIds,
   };
+}
+
+/**
+ * Copies session titles from OpenChamber onto every linked card. This covers
+ * manual renames as well as AI-generated session titles, for auto-imported and
+ * board-created cards alike. Empty or missing session titles never overwrite a
+ * card title.
+ */
+export function applySessionTitleSync(
+  state: KanbanState,
+  sessionTitles: ReadonlyMap<string, string>,
+  now: number,
+): { changed: boolean; cardIds: string[] } {
+  const changedIds: string[] = [];
+  for (const card of state.cards) {
+    if (!card.linkedSessionId) continue;
+    const title = sessionCardTitle(sessionTitles.get(card.linkedSessionId));
+    if (title === null || title === card.title) continue;
+    card.title = title;
+    touch(card, now);
+    changedIds.push(card.id);
+  }
+  return { changed: changedIds.length > 0, cardIds: changedIds };
 }
 
 // ---------------------------------------------------------------------------

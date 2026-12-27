@@ -20,7 +20,7 @@ Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-bo
 
 - Every card carries its own project scope (`openchamber:chats` or an added project). There is no board-level project selector; changing a chip never moves an existing session.
 - OpenChamber session state is mirrored both ways (see Sidebar sync).
-- The service persists state to one atomic JSON file and talks to OpenChamber's local desktop API for session starts with attachments, model metadata, dictation, project registration, In work marks, and session sync.
+- The service persists state to one atomic JSON file and talks to OpenChamber's local desktop API for session starts with attachments, model metadata, dictation, project registration, In work marks, session title sync, and session sync.
 
 ## Repository layout
 
@@ -32,7 +32,8 @@ Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-bo
   - `store.ts` — `state.json` load/save, atomic writes (temp file + rename), serialized mutations, corruption refusal.
   - `attachments.ts` — attachment file storage and local-API session start with file parts.
   - `work.ts` — marks a linked session done in OpenChamber's In work list.
-  - `sessions.ts` — reads OpenChamber sessions and projects for sidebar sync.
+  - `titles.ts` — renames a linked OpenChamber session when its card title changes.
+  - `sessions.ts` — reads OpenChamber sessions and projects for sidebar sync, plus all session titles for linked card title sync.
   - `models.ts` — reads and compacts OpenChamber's model catalog.
   - `projects.ts` — adds a project folder through OpenChamber's local API.
   - `project-picker.ts` — native OS folder picker (Windows PowerShell/IFileDialog, macOS osascript, Linux zenity/kdialog) and the in-memory pick-job manager/poll endpoints.
@@ -42,7 +43,7 @@ Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-bo
 - `src/panel/` — `main.ts` (panel UI/state), `dom.ts` (DOM helpers, icons, anchored menus).
 - `panel/` — committed built bundles and static assets the extension serves (`main.js`, `index.html`, `styles.css`, icons).
 - `service/` — committed built service bundle (`main.js`).
-- `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`, `project-picker.test.ts`, `picker-http.test.ts`, `panel-sandbox.test.ts`.
+- `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `titles.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`, `project-picker.test.ts`, `picker-http.test.ts`, `panel-sandbox.test.ts`.
 - `scripts/` — `build.ts` (guest bundle builds), `smoke.ts` (end-to-end loopback service smoke test with mock host/local API, sections 1–14).
 - `docs/screenshots/` — README screenshots generated from the current built panel in the mock harness.
 - `AGENTS.md` — this file. `README.md` — user-facing page. `.github/workflows/check.yml` — CI typecheck, unit tests, package check, smoke.
@@ -76,11 +77,12 @@ bun run docs-shots.mjs   # regenerate docs/screenshots from the built panel (if 
 - **Manual moves:** Draft → Ready, Ready → Draft, Review → Done, Ready → In Progress (starts a session via `start`), and failed/interrupted In Progress → Ready (`return-to-ready`). Moving to Ready requires a title, a non-empty prompt, and an available project chip (unless the card is imported). Prompt locks when the card enters Ready. Project/model/variant/agent lock once work starts; returning a failed/interrupted card to Ready re-enables project/model/agent edits, while the prompt stays locked until it returns to Draft.
 - **Click behavior:** Draft/Ready cards and unlinked cards open the card modal. Linked In Progress, Review, and Done cards open their OpenChamber session directly.
 - **Done:** Review → Done is manual and final. It marks the linked session done in OpenChamber's In work list. Events and reconciliation never move Done cards; sidebar sync may move a Done card back to Review if its session re-enters In work. Done cards are read-only and never show Model or model/agent settings.
-- **Start:** dragging Ready → In Progress creates an in-flight attempt and replies `202` before launching the host call. A card with attachments uses the local desktop API (create session, then send prompt with files); text-only cards use guest `sessions.start`. Title stays editable until Done; everything else is frozen.
+- **Start:** dragging Ready → In Progress creates an in-flight attempt and replies `202` before launching the host call. A card with attachments uses the local desktop API (create session, then send prompt with files); text-only cards use guest `sessions.start`. Title stays editable until Done; everything else is frozen. If the title changes while the start is in flight, the new title is pushed to the session once it links.
 - **Start failures:** a failed start leaves the card In Progress with a **Start failed** badge/error. `retry-start` warns first because OpenChamber may have created a session the card never learned about. `return-to-ready` clears the failure and unlocks project/model/agent edits (prompt stays locked). Interrupted attempts after service restart show **Start interrupted** and wait for the user. Nothing retries automatically.
 - **Events:** `question-asked` / `permission-asked` → Review · Needs input (+ sidebar warning mark); `turn-finished` → Review · Finished; `turn-failed` → Review · Failed; `turn-started` on a Review card → In Progress. While in Review, events can update the reason, but only a new turn changes the column. Moving to Review never stops, pauses, or archives the session.
 - **Sidebar marks:** one `Needs input` warning mark remains on a session while any linked card in Review · Needs input points to it. Marks are rebuilt on service start and on open/reconcile; they live only while the service process runs.
 - **Reconciliation:** runs once on service start and once whenever the board opens (no timers/polling). Checks linked In Progress / Review cards with `sessions.status`: `waiting` → Review · Needs input; `busy` → Review card moves to In Progress; `idle` → In Progress moves to Review · Finished and Review · Needs input moves to Finished. Failed checks leave cards unchanged and show a notice with **Check again**.
+- **Title sync:** linked card titles and session titles stay in sync two ways. Editing a linked card's title pushes `PATCH /api/session/:sessionId` to OpenChamber; session renames (including OpenChamber's **Rename with AI**) copy onto the card title on reconcile. Empty session titles never overwrite a card title. A failed local push stays pending, keeps the card title through reconciliation, and retries on the next reconcile.
 - **Auto-save:** the modal has no Save/Cancel buttons. Text edits debounce 600 ms; project/model/thinking/agent selections save immediately. X, Esc, or outside click flushes pending edits first. New cards auto-create once title, prompt, or an attachment has content; a blank new modal creates nothing. Editing an existing card shows Saving…/Saved and Delete in the footer. Conflicts offer **Reload latest**.
 
 ## Sidebar sync
@@ -90,11 +92,11 @@ Mirrors OpenChamber's sidebar session state across all projects; backfills on re
 - In work (`open`) sessions import as cards in Review initially; reconciliation then moves busy ones to In Progress and waiting ones to Review · Needs input. Marked-done (`done`) sessions import into Done.
 - Existing linked cards follow the same state. A Done card moves back to Review · Finished when its session re-enters In work (new message or **Track as in work**). Reopening a marked-done session moves its card back; archiving or deleting it removes an auto-imported card.
 - Matching OpenChamber's In work rule, chat sessions, child sessions, archived sessions, untracked sessions, and pinned sessions (unless `sessionWorkIncludesPinned` is on) are skipped. When `sessionWorkEnabled` is off, no In work sessions are imported.
-- Auto-imported cards are flagged `imported: true` in state, may have an empty prompt, and have no prompt field in the editor. Their title, model, and agent are captured at import; later session renames or model switches do not rewrite the card. Deleting an auto-imported card does not delete the session; it can return on a later reconcile while the session is still In work or done.
+- Auto-imported cards are flagged `imported: true` in state, may have an empty prompt, and have no prompt field in the editor. Their title follows session title sync (manual renames and AI-generated titles update the card); their model and agent are captured at import and later model switches do not rewrite them. Deleting an auto-imported card does not delete the session; it can return on a later reconcile while the session is still In work or done.
 - Board-created cards are never auto-removed by sync. If their linked session is deleted from OpenChamber, the card remains on the board.
 - Imported sessions map to board projects by OpenChamber's project list and `settings.json` project paths (worktrees map to their project root; chat directories map to Chats; unknown paths get a `path_<base64url>` project id).
-- Live updates rely on the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms), so a closed board catches up on its next reconcile.
-- Reads sessions and projects from the local desktop API (`GET /api/session` with cursor pagination and `GET /api/project`) plus `projects`, `sessionWorkEnabled`, and `sessionWorkIncludesPinned` from `settings.json`. If the local API is unavailable or password-protected, sync is skipped and logged once per error; board-created cards keep working.
+- Live updates rely on the open panel's `onSessions` workspace subscription (best-effort, debounced 500 ms) and include session titles in the snapshot signature, so title-only renames trigger reconcile. A closed board catches up on its next reconcile.
+- Reads sessions and projects from the local desktop API (`GET /api/session` with cursor pagination and `GET /api/project`) plus `projects`, `sessionWorkEnabled`, and `sessionWorkIncludesPinned` from `settings.json`. Session titles are collected for every returned session (including chats, archived, and sessions outside In work/done) so linked cards keep their titles current. If the local API is unavailable or password-protected, sync is skipped and logged once per error; board-created cards keep working.
 
 ## Model catalog, Thinking, agents, defaults
 
@@ -217,6 +219,7 @@ Local desktop API calls (base `http://127.0.0.1:<desktopLocalPort>`):
 
 - `POST /api/openchamber/sessions` then `POST /api/session/<sessionId>/prompt?directory=…` — start cards with attachments and send file parts.
 - `POST /api/openchamber/sessions/:sessionId/metadata` — mark Done in OpenChamber's In work list.
+- `PATCH /api/session/<sessionId>` with `{ title }` and an encoded `x-opencode-directory` header — rename a linked session when its card title changes.
 - `POST /api/openchamber/directory` — add a project folder `{ path }`.
 - `GET /api/session?limit=200[&cursor=…]` and `GET /api/project` — read sessions/projects for sidebar sync.
 - `GET /api/model` and `GET /api/model/default` — model catalog and variants for Thinking.
@@ -233,8 +236,8 @@ Local desktop API calls (base `http://127.0.0.1:<desktopLocalPort>`):
 
 ## Testing notes
 
-- `scripts/smoke.ts` covers every route, failure path, mark transition, sidebar sync, dictation, attachment upload/lock/start/cleanup, add project, restart persistence, and corruption guard (sections 1–14), including picker route validation.
-- `test/project-picker.test.ts` covers native picker command orchestration/output parsing for Windows/macOS/Linux and the pick-job manager; `test/picker-http.test.ts` covers the picker HTTP routes end-to-end.
+- `scripts/smoke.ts` covers every route, failure path, mark transition, sidebar sync, two-way session title sync, dictation, attachment upload/lock/start/cleanup, add project, restart persistence, and corruption guard (sections 1–14), including picker route validation.
+- `test/titles.test.ts` covers the session title rename request; `test/project-picker.test.ts` covers native picker command orchestration/output parsing for Windows/macOS/Linux and the pick-job manager; `test/picker-http.test.ts` covers the picker HTTP routes end-to-end.
 - When present locally, `.scratch/ui-harness` boots the built `service/main.js` and serves the built `panel/` against a mock OpenChamber host. It supports forced start success/failure/hold, session status control, session events, dictation WebSocket mock, model picker mock, project directory mock, mocked folder picker results, and screenshot generation.
 - Those browser tests assert Composer layout, dark menus, model-aware Thinking and resets, auto-save flush/create/blank rules, attachment and dictation flows, add-project flow (native picker start/poll via the proxy, busy state, cancel, errors, selection), and layout/overflow checks.
 - CI (`check.yml`) runs typecheck, unit tests, `openchamber-guest-check`, and service smoke test.

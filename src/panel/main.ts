@@ -541,7 +541,7 @@ async function setupProjectsSubscription(): Promise<void> {
 function sessionSnapshotSignature(snapshot: GuestSessionsSnapshot): string {
   const rows = snapshot.sessions
     .filter((session) => session.parentId === null)
-    .map((session) => `${session.id}:${session.inWork === true ? 1 : 0}:${session.archivedAt ?? ''}:${session.activity}:${session.outcome ?? ''}`)
+    .map((session) => `${session.id}:${encodeURIComponent(session.title ?? '')}:${session.inWork === true ? 1 : 0}:${session.archivedAt ?? ''}:${session.activity}:${session.outcome ?? ''}`)
     .sort();
   return `${snapshot.projectId}|${rows.join(';')}`;
 }

@@ -299,7 +299,32 @@ async function fetchAllSessionItems(port: number, fetchImpl: typeof fetch, timeo
   return items;
 }
 
-export async function readOpenChamberSyncedSessions(options: OpenChamberSessionsOptions = {}): Promise<SyncedSession[]> {
+export type OpenChamberSessionSync = {
+  sessions: SyncedSession[];
+  titles: Map<string, string>;
+};
+
+/**
+ * Collects every top-level session title OpenChamber returns, including chats,
+ * archived sessions, and sessions outside In work/done. Linked board cards keep
+ * their titles in sync even when their session is not part of sidebar state.
+ */
+export function mapOpenChamberSessionTitles(items: readonly unknown[]): Map<string, string> {
+  const titles = new Map<string, string>();
+  for (const raw of items) {
+    if (!isRecord(raw)) continue;
+    const sessionId = asTrimmedString(raw.id);
+    if (!sessionId) continue;
+    const title = asTrimmedString(raw.title);
+    if (!title) continue;
+    if (!titles.has(sessionId)) titles.set(sessionId, title);
+  }
+  return titles;
+}
+
+export async function readOpenChamberSessionSync(
+  options: OpenChamberSessionsOptions = {},
+): Promise<OpenChamberSessionSync> {
   const settingsPath = options.settingsPath ?? openChamberSettingsPath();
   const fetchImpl = options.fetch ?? fetch;
   const timeoutMs = options.timeoutMs ?? 5000;
@@ -319,5 +344,12 @@ export async function readOpenChamberSyncedSessions(options: OpenChamberSessions
     fetchAllSessionItems(port, fetchImpl, timeoutMs),
     fetchJson(fetchImpl, `http://127.0.0.1:${port}/api/project`, timeoutMs).catch(() => null),
   ]);
-  return mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config);
+  return {
+    sessions: mapOpenChamberSessions(items, parseOpenCodeProjects(projectRows), config),
+    titles: mapOpenChamberSessionTitles(items),
+  };
+}
+
+export async function readOpenChamberSyncedSessions(options: OpenChamberSessionsOptions = {}): Promise<SyncedSession[]> {
+  return (await readOpenChamberSessionSync(options)).sessions;
 }

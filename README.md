@@ -31,8 +31,8 @@ This is the feature that let me drop the sidebar. The board is not a separate to
 
 | Direction | What happens | Why it helps |
 | --- | --- | --- |
-| **OpenChamber → Board** | Sessions in **In work** appear automatically: busy → **In Progress**, waiting → **Review · Needs input**, idle → **Review · Finished**. Sessions marked done → **Done**. Reopening a done session moves its card back; archiving or deleting an auto-imported session removes its card. | Every active and finished session across all projects lands in one place. You never lose track of work you started elsewhere. |
-| **Board → OpenChamber** | Dragging **Ready → In Progress** starts a session. Dragging **Review → Done** marks the session done in OpenChamber's In work list. A **Needs input** card marks the session in the sidebar. Live turn events move cards between In Progress and Review. | You steer work from the board while OpenChamber stays in sync. The sidebar becomes optional. |
+| **OpenChamber → Board** | Sessions in **In work** appear automatically: busy → **In Progress**, waiting → **Review · Needs input**, idle → **Review · Finished**. Sessions marked done → **Done**. Session renames — manual or **Rename with AI** — update the linked card title. Reopening a done session moves its card back; archiving or deleting an auto-imported session removes its card. | Every active and finished session across all projects lands in one place. You never lose track of work you started elsewhere. |
+| **Board → OpenChamber** | Dragging **Ready → In Progress** starts a session. Dragging **Review → Done** marks the session done in OpenChamber's In work list. Editing a linked card's title renames its session. A **Needs input** card marks the session in the sidebar. Live turn events move cards between In Progress and Review. | You steer work from the board while OpenChamber stays in sync. The sidebar becomes optional. |
 
 **What it means day to day:** start a session in OpenChamber and it shows up on the board. Start from a card and it becomes a real session. Mark a card Done and it leaves OpenChamber's In work list. One workflow, no duplicate tracking.
 
@@ -92,7 +92,7 @@ There is no files, network, notifications, transcript, or answer-reading permiss
 
 **Stable · desktop-first · MIT licensed · OpenChamber 2.12+**
 
-- Sidebar sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error; the board keeps working. Adding a project opens your system's folder picker (on Linux it uses `zenity` or `kdialog`).
+- Sidebar sync, title sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error or stay pending; the board keeps working. Adding a project opens your system's folder picker (on Linux it uses `zenity` or `kdialog`).
 - Card order is fixed within a row; drag moves cards between columns. No search, filters, auto-retry, or card-face action buttons in this version.
 - Full architecture, API reference, storage schema, and contributor notes live in [AGENTS.md](AGENTS.md).
 
@@ -116,7 +116,7 @@ No. Done marks the linked session as done in OpenChamber's In work list. Deletin
 
 ### Does two-way sync change my prompts or transcripts?
 
-No. The extension reads session identifiers, status, and metadata for sync. It does not request transcript or message-content access. Starting a card creates a session with the prompt and files you wrote.
+No. The extension reads session identifiers, titles, status, and metadata for sync. It does not request transcript or message-content access. Starting a card creates a session with the prompt and files you wrote.
 
 ### Does it send my data anywhere?
 

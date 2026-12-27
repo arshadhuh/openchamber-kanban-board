@@ -251,6 +251,9 @@ function createMockOpenChamberApi() {
     dictationText: 'Add a dictated sentence',
     createdSessions: [] as Array<{ sessionId: string; body: any }>,
     promptCalls: [] as Array<{ sessionId: string; directory: string | null; body: any }>,
+    renameCalls: [] as Array<{ sessionId: string; directory: string | null; body: any }>,
+    renameError: null as string | null,
+    renameStatus: 200,
     projectAddCalls: [] as Array<{ path: string }>,
     projectAddError: null as string | null,
     sessionCounter: 0,
@@ -371,6 +374,36 @@ function createMockOpenChamberApi() {
             projects: [{ id, path: resolvedPath, label, addedAt: Date.now(), lastOpenedAt: Date.now() }],
           },
         });
+        return;
+      }
+      const renameMatch = /^\/api\/session\/([^/]+)$/.exec(url.pathname);
+      if (req.method === 'PATCH' && renameMatch) {
+        let body: any;
+        try {
+          body = JSON.parse(await readRequest(req));
+        } catch {
+          reply(400, { error: 'Bad JSON.' });
+          return;
+        }
+        const sessionId = decodeURIComponent(renameMatch[1] ?? '');
+        const rawDirectory = req.headers['x-opencode-directory'];
+        let directory: string | null = null;
+        if (typeof rawDirectory === 'string' && rawDirectory) {
+          try {
+            directory = decodeURIComponent(rawDirectory);
+          } catch {
+            directory = rawDirectory;
+          }
+        }
+        state.renameCalls.push({ sessionId, directory, body });
+        if (state.renameError) {
+          reply(state.renameStatus, { error: state.renameError });
+          return;
+        }
+        const session = state.sessions.find((entry: any) => entry.id === sessionId);
+        if (session && typeof body?.title === 'string') session.title = body.title;
+        res.writeHead(204);
+        res.end();
         return;
       }
       const match = /^\/api\/openchamber\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
@@ -836,12 +869,20 @@ async function main(): Promise<void> {
     assert.equal(linkedB.title, 'Card B renamed');
     assert.ok(linkedB.linkedAt);
     assert.equal(host.state.starts.length, startsBeforeB + 1);
+    await waitFor('start-time title edit pushed to OpenChamber', () =>
+      openChamberApi.state.renameCalls.some((call) => call.sessionId === 'ses_B' && call.body.title === 'Card B renamed'));
+    assert.equal(
+      openChamberApi.state.renameCalls.find((call) => call.sessionId === 'ses_B' && call.body.title === 'Card B renamed')?.directory,
+      'C:/mock/ses_B',
+    );
     assert.equal((await request(service, token, 'POST', `/cards/${cardB.id}/start`, { expectedRevision: linkedB.revision })).json.code, 'ALREADY_STARTED');
     assert.equal((await request(service, token, 'POST', `/cards/${cardB.id}/retry-start`, { expectedRevision: linkedB.revision })).json.code, 'ALREADY_STARTED');
     assert.equal((await request(service, token, 'POST', `/cards/${cardB.id}/return-to-ready`, { expectedRevision: linkedB.revision })).json.code, 'ALREADY_STARTED');
     assert.equal((await transition(cardB.id, 'draft', linkedB.revision)).json.code, 'INVALID_TRANSITION');
     assert.equal((await patch(cardB.id, linkedB.revision, { agent: 'build' })).json.code, 'CARD_LOCKED');
     assert.equal((await patch(cardB.id, linkedB.revision, { title: 'Card B' })).status, 200);
+    await waitFor('linked card title edit pushed to OpenChamber', () =>
+      openChamberApi.state.renameCalls.some((call) => call.sessionId === 'ses_B' && call.body.title === 'Card B'));
 
     console.log('4. Session events: review reasons, turn-started, sidebar marks, idempotence');
     assert.equal((await request(service, token, 'POST', '/session-events', undefined, {}, '{}')).status, 400);
@@ -1355,6 +1396,17 @@ async function main(): Promise<void> {
       'Sessions already marked done in the sidebar are not written again',
     );
 
+    // A session title changed in OpenChamber (including Rename with AI) updates the linked card.
+    openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_idle')!.title = 'AI renamed idle';
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('session title update flows to imported card', async () =>
+      cardBySession(await getState(), 'ses_sync_idle')?.title === 'AI renamed idle');
+    const idleRenamedCard = cardBySession(await getState(), 'ses_sync_idle');
+    assert.equal(idleRenamedCard.column, 'review');
+    assert.equal(idleRenamedCard.imported, true);
+    assert.ok(idleRenamedCard.revision > idleCard.revision);
+
     // Marking the idle sidebar session done moves its card to Done without a metadata write.
     const idleSession = openChamberApi.state.sessions.find((session) => session.id === 'ses_sync_idle')!;
     idleSession.metadata.openchamber.work = { state: 'done', doneAt: syncNow + 1000 };
@@ -1390,14 +1442,73 @@ async function main(): Promise<void> {
     assert.equal(cardFBeforeSidebarDone.column, 'review');
     openChamberApi.state.sessions.push(sidebarSession('ses_F', {
       location: { directory: 'C:/mock/ses_F' },
-      title: 'Restart needs input',
+      title: 'AI renamed F',
       metadata: { openchamber: { work: { state: 'done', doneAt: syncNow + 4000 } } },
     }));
     reply = await request(service, token, 'POST', '/reconcile');
     assert.equal(reply.status, 200, reply.text);
     await waitFor('board-created card follows sidebar Mark done', async () =>
       (await freshCard(cardF.id))?.column === 'done');
+    const renamedF = await freshCard(cardF.id);
+    assert.equal(renamedF.title, 'AI renamed F');
+    assert.equal(renamedF.prompt, 'Prompt F');
     assert.equal(openChamberApi.state.metadataCalls.length, metadataCallsBeforeSync);
+
+    // Card title edits rename the linked OpenChamber session and survive sync.
+    openChamberApi.state.sessions.push(sidebarSession('ses_I', {
+      location: { directory: 'C:/mock/ses_I' },
+      title: 'Restart in progress',
+      metadata: { openchamber: { work: { state: 'open', openedAt: syncNow, openedBy: 'auto' } } },
+    }));
+    let cardITitleState = await freshCard(cardI.id);
+    const renamesBeforeI = openChamberApi.state.renameCalls.length;
+    reply = await patch(cardI.id, cardITitleState.revision, { title: 'Board renamed I' });
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('linked card title push reaches OpenChamber', () =>
+      openChamberApi.state.renameCalls.slice(renamesBeforeI).some((call) => call.sessionId === 'ses_I' && call.body.title === 'Board renamed I'));
+    const cardIRenameCall = openChamberApi.state.renameCalls
+      .slice(renamesBeforeI)
+      .find((call) => call.sessionId === 'ses_I' && call.body.title === 'Board renamed I')!;
+    assert.equal(cardIRenameCall.directory, 'C:/mock/ses_I');
+    await waitFor('mock session title follows card rename', () =>
+      openChamberApi.state.sessions.find((session) => session.id === 'ses_I')?.title === 'Board renamed I');
+    assert.equal((await freshCard(cardI.id)).title, 'Board renamed I');
+
+    // If OpenChamber refuses the rename, reconciliation keeps the pending card title and retries.
+    openChamberApi.state.renameError = 'UI authentication required';
+    openChamberApi.state.renameStatus = 401;
+    cardITitleState = await freshCard(cardI.id);
+    const failedRenamesBefore = openChamberApi.state.renameCalls.length;
+    reply = await patch(cardI.id, cardITitleState.revision, { title: 'Pending title I' });
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('pending rename attempt reaches OpenChamber', () =>
+      openChamberApi.state.renameCalls.slice(failedRenamesBefore).some((call) => call.sessionId === 'ses_I' && call.body.title === 'Pending title I'));
+    const retriesBefore = openChamberApi.state.renameCalls.length;
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal((await freshCard(cardI.id)).title, 'Pending title I');
+    await waitFor('reconcile retries the pending rename', () =>
+      openChamberApi.state.renameCalls.slice(retriesBefore).some((call) => call.sessionId === 'ses_I' && call.body.title === 'Pending title I'));
+
+    openChamberApi.state.renameError = null;
+    openChamberApi.state.renameStatus = 200;
+    const successRenamesBefore = openChamberApi.state.renameCalls.length;
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    await waitFor('pending rename is pushed successfully', () =>
+      openChamberApi.state.sessions.find((session) => session.id === 'ses_I')?.title === 'Pending title I');
+    assert.ok(
+      openChamberApi.state.renameCalls
+        .slice(successRenamesBefore)
+        .some((call) => call.sessionId === 'ses_I' && call.body.title === 'Pending title I'),
+    );
+    assert.equal((await freshCard(cardI.id)).title, 'Pending title I');
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    const settledRevisionI = (await freshCard(cardI.id)).revision;
+    reply = await request(service, token, 'POST', '/reconcile');
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal((await freshCard(cardI.id)).revision, settledRevisionI, 'Matching remote and card titles are stable');
 
     console.log('12. Dictation transcription through OpenChamber local WebSocket');
     const dictationAudio = new Uint8Array(16_000);
