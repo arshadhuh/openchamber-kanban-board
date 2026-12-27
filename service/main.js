@@ -1,4 +1,4 @@
-// node_modules/@openchamber/sdk/dist/scrollbar-style.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
 :root {
@@ -57,11 +57,11 @@ function installGuestScrollbarActivity(doc) {
   }, { capture: true, passive: true });
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
-// node_modules/@openchamber/sdk/dist/manifest.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/manifest.js
 var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
 var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
 var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
-// node_modules/@openchamber/sdk/dist/session-events.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/session-events.js
 var GUEST_SESSION_EVENT_TYPES = [
   "turn-finished",
   "turn-failed",
@@ -146,7 +146,7 @@ var readSessionEventRequest = (body) => {
   }
   return request;
 };
-// node_modules/@openchamber/sdk/dist/service-host.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 30000;
@@ -219,11 +219,11 @@ var createServiceHost = ({ env }) => {
     }
   };
 };
-// node_modules/@openchamber/sdk/dist/file-editor.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/file-editor.js
 var patternExpressions = new Map;
-// node_modules/@openchamber/sdk/dist/opencode-plugin.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/opencode-plugin.js
 var RESERVED_OPTION_KEYS = new Set(["prototype", "constructor"]);
-// node_modules/@openchamber/sdk/dist/contract.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
 var HOST_REQUEST_ERROR_CODES = [
@@ -279,7 +279,7 @@ var HOST_PUSH_TYPES = new Set([
   "microphone-audio",
   "microphone-ended"
 ]);
-// node_modules/@openchamber/sdk/dist/service-providers.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
   "browser.snapshot",
@@ -300,7 +300,7 @@ var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
 var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
-// node_modules/@openchamber/sdk/dist/service-surface.js
+// ../../../../../Desktop/Projects/kanban-board/node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // src/service/app.ts
@@ -3013,9 +3013,423 @@ async function addOpenChamberProject(requestedPath, options = {}) {
   return { path: resolvedPath, project };
 }
 
+// src/service/project-picker.ts
+import { spawn } from "node:child_process";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join as join5 } from "node:path";
+var DEFAULT_POLL_WAIT_MS = 1e4;
+var FINISHED_JOB_TTL_MS = 10 * 60 * 1000;
+var PICKER_TITLE = "Select project folder";
+var WINDOWS_PICKER_CSHARP = String.raw`
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public static class KanbanFolderPicker {
+  private const uint FOS_PICKFOLDERS = 0x00000020;
+  private const uint FOS_FORCEFILESYSTEM = 0x00000040;
+  private const uint FOS_PATHMUSTEXIST = 0x00000800;
+  private const uint FOS_NOCHANGEDIR = 0x00000008;
+  private const uint SIGDN_FILESYSPATH = 0x80058000;
+  private const int ERROR_CANCELLED = unchecked((int)0x800704C7);
+
+  [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IFileDialog {
+    [PreserveSig] int Show(IntPtr parent);
+    void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
+    void SetFileTypeIndex(uint iFileType);
+    void GetFileTypeIndex(out uint piFileType);
+    void Advise(IntPtr pfde, out uint pdwCookie);
+    void Unadvise(uint dwCookie);
+    void SetOptions(uint fos);
+    void GetOptions(out uint pfos);
+    void SetDefaultFolder(IShellItem psi);
+    void SetFolder(IShellItem psi);
+    void GetFolder(out IShellItem ppsi);
+    void GetCurrentSelection(out IShellItem ppsi);
+    void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string pszName);
+    void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+    void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+    void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string pszText);
+    void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+    void GetResult(out IShellItem ppsi);
+    void AddPlace(IShellItem psi, int fdap);
+    void SetDefaultExtension([MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+    void Close(int hr);
+    void SetClientGuid(ref Guid guid);
+    void ClearClientData();
+    void SetFilter(IntPtr pFilter);
+  }
+
+  [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  private interface IShellItem {
+    void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+    void GetParent(out IShellItem ppsi);
+    void GetDisplayName(uint sigdnName, out IntPtr ppszName);
+    void GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+    void Compare(IShellItem psi, uint hint, out int piOrder);
+  }
+
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetForegroundWindow();
+
+  public static string Pick(string title) {
+    IntPtr owner = GetForegroundWindow();
+    try {
+      foreach (Process process in Process.GetProcessesByName("OpenChamber")) {
+        if (process.MainWindowHandle != IntPtr.Zero) {
+          owner = process.MainWindowHandle;
+          break;
+        }
+      }
+    } catch {
+      // Fall back to the foreground window below.
+    }
+    return PickWithOwner(title, owner);
+  }
+
+  public static string PickWithOwner(string title, IntPtr owner) {
+    IFileDialog dialog = null;
+    IShellItem item = null;
+    try {
+      Type type = Type.GetTypeFromCLSID(new Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7"));
+      dialog = (IFileDialog)Activator.CreateInstance(type);
+      uint options;
+      dialog.GetOptions(out options);
+      dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+      if (!string.IsNullOrEmpty(title)) dialog.SetTitle(title);
+      int hr = dialog.Show(owner);
+      if (hr == ERROR_CANCELLED) return null;
+      if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+      dialog.GetResult(out item);
+      IntPtr pszPath;
+      item.GetDisplayName(SIGDN_FILESYSPATH, out pszPath);
+      try {
+        return Marshal.PtrToStringUni(pszPath);
+      } finally {
+        if (pszPath != IntPtr.Zero) Marshal.FreeCoTaskMem(pszPath);
+      }
+    } finally {
+      if (item != null) Marshal.ReleaseComObject(item);
+      if (dialog != null) Marshal.ReleaseComObject(dialog);
+    }
+  }
+}
+`;
+var WINDOWS_PICKER_SCRIPT = `$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$title = '${PICKER_TITLE}'
+$source = @'
+${WINDOWS_PICKER_CSHARP}
+'@
+$picked = $null
+try {
+  Add-Type -TypeDefinition $source -Language CSharp
+  $picked = [KanbanFolderPicker]::Pick($title)
+} catch {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    $fallback = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fallback.Description = $title
+    $fallback.ShowNewFolderButton = $true
+    if ($fallback.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $picked = $fallback.SelectedPath }
+  } catch {
+    $message = $_.Exception.Message -replace '[\\r\\n]+', ' '
+    [Console]::Error.WriteLine($message)
+    exit 1
+  }
+}
+if ($null -eq $picked -or $picked.Trim().Length -eq 0) {
+  [Console]::Out.WriteLine('CANCELLED')
+  exit 0
+}
+[Console]::Out.WriteLine('PICKED:' + [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($picked)))
+exit 0
+`;
+
+class ProjectPickerManager {
+  pickFolder;
+  pollWaitMs;
+  jobs = new Map;
+  activeId = null;
+  closed = false;
+  constructor(options = {}) {
+    this.pickFolder = options.pickFolder ?? pickNativeFolder;
+    this.pollWaitMs = options.pollWaitMs ?? DEFAULT_POLL_WAIT_MS;
+  }
+  start() {
+    if (this.closed) {
+      throw new KanbanError("SERVICE_SHUTTING_DOWN", "The Kanban service is shutting down.", 503);
+    }
+    if (this.activeId) {
+      const active = this.jobs.get(this.activeId);
+      if (active && active.status === "pending") {
+        throw new KanbanError("PICKER_IN_FLIGHT", "A folder picker is already open. Finish or cancel it first.", 409);
+      }
+      this.activeId = null;
+    }
+    this.prune();
+    const job = {
+      id: `pick_${randomUUID3()}`,
+      status: "pending",
+      createdAt: Date.now(),
+      controller: new AbortController,
+      waiters: new Set
+    };
+    this.jobs.set(job.id, job);
+    this.activeId = job.id;
+    const settle = (next) => {
+      if (job.status !== "pending")
+        return;
+      job.status = next.status;
+      if (next.status === "picked")
+        job.path = next.path;
+      if (next.status === "failed")
+        job.error = next.error;
+      job.finishedAt = Date.now();
+      if (this.activeId === job.id)
+        this.activeId = null;
+      const waiters = [...job.waiters];
+      job.waiters.clear();
+      for (const wake of waiters)
+        wake();
+    };
+    this.pickFolder({ signal: job.controller.signal }).then((result) => {
+      if (result.status === "cancelled") {
+        settle({ status: "cancelled" });
+        return;
+      }
+      const path = result.path.trim();
+      if (path)
+        settle({ status: "picked", path });
+      else
+        settle({ status: "failed", error: "The folder picker didn't return a folder." });
+    }, (error) => {
+      if (job.controller.signal.aborted || this.closed) {
+        settle({ status: "cancelled" });
+        return;
+      }
+      settle({ status: "failed", error: pickerErrorMessage(error) });
+    });
+    return { pickId: job.id };
+  }
+  async poll(pickId) {
+    const job = this.jobs.get(pickId);
+    if (!job)
+      throw new KanbanError("NOT_FOUND", "Folder picker session not found.", 404);
+    if (job.status === "pending") {
+      await new Promise((resolve) => {
+        let settled = false;
+        let timer;
+        const wake = () => {
+          if (settled)
+            return;
+          settled = true;
+          if (timer !== undefined)
+            clearTimeout(timer);
+          job.waiters.delete(wake);
+          resolve();
+        };
+        timer = setTimeout(wake, this.pollWaitMs);
+        job.waiters.add(wake);
+      });
+    }
+    if (job.status === "pending")
+      return { status: "pending" };
+    this.jobs.delete(pickId);
+    if (job.status === "failed") {
+      throw new KanbanError("PROJECT_PICK_FAILED", job.error || "Couldn't open the folder picker.", 502);
+    }
+    if (job.status === "picked")
+      return { status: "picked", path: job.path ?? "" };
+    return { status: "cancelled" };
+  }
+  shutdown() {
+    this.closed = true;
+    const jobs = [...this.jobs.values()];
+    this.jobs.clear();
+    this.activeId = null;
+    for (const job of jobs) {
+      if (job.status === "pending") {
+        job.status = "cancelled";
+        job.finishedAt = Date.now();
+        job.controller.abort();
+      }
+      const waiters = [...job.waiters];
+      job.waiters.clear();
+      for (const wake of waiters)
+        wake();
+    }
+  }
+  prune() {
+    const cutoff = Date.now() - FINISHED_JOB_TTL_MS;
+    for (const [id, job] of this.jobs) {
+      if (job.status !== "pending" && (job.finishedAt ?? job.createdAt) < cutoff) {
+        this.jobs.delete(id);
+      }
+    }
+  }
+}
+function pickerErrorMessage(error) {
+  const message = (error instanceof Error ? error.message : String(error ?? "")).trim();
+  if (!message)
+    return "Couldn't open the folder picker.";
+  return message.length > 300 ? `${message.slice(0, 297)}...` : message;
+}
+function abortedError() {
+  const error = new Error("Folder picker cancelled.");
+  error.name = "AbortError";
+  return error;
+}
+function cleanProcessMessage(text) {
+  const cleaned = text.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned)
+    return "";
+  return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+}
+function parseWindowsPickerOutput(stdout) {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let index = lines.length - 1;index >= 0; index -= 1) {
+    const line = lines[index];
+    if (!line.startsWith("PICKED:"))
+      continue;
+    const encoded = line.slice("PICKED:".length).trim();
+    if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded))
+      return null;
+    const path = Buffer.from(encoded, "base64").toString("utf8").trim();
+    return path ? { status: "picked", path } : null;
+  }
+  return lines.includes("CANCELLED") ? { status: "cancelled" } : null;
+}
+function runProcess(command, args, options = {}) {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let child;
+    const finish = (result) => {
+      if (settled)
+        return;
+      settled = true;
+      resolve(result);
+    };
+    try {
+      child = spawn(command, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        ...options.signal ? { signal: options.signal } : {}
+      });
+    } catch (error) {
+      const failure = error;
+      finish({
+        code: null,
+        stdout: "",
+        stderr: "",
+        notFound: failure.code === "ENOENT",
+        aborted: failure.name === "AbortError",
+        failure: failure.message || String(error)
+      });
+      return;
+    }
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk) => {
+      if (stdout.length < 64 * 1024)
+        stdout += chunk;
+    });
+    child.stderr?.on("data", (chunk) => {
+      if (stderr.length < 64 * 1024)
+        stderr += chunk;
+    });
+    child.once("error", (error) => {
+      finish({
+        code: null,
+        stdout,
+        stderr,
+        notFound: error.code === "ENOENT",
+        aborted: error.name === "AbortError",
+        failure: error.message || String(error)
+      });
+    });
+    child.once("close", (code) => {
+      finish({ code, stdout, stderr, notFound: false, aborted: false, failure: null });
+    });
+  });
+}
+function windowsPowerShellPath() {
+  const root = process.env.SystemRoot || process.env.windir;
+  if (root) {
+    const candidate = join5(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (existsSync(candidate))
+      return candidate;
+  }
+  return "powershell.exe";
+}
+async function pickWindowsFolder(signal, run) {
+  const encoded = Buffer.from(WINDOWS_PICKER_SCRIPT, "utf16le").toString("base64");
+  const result = await run(windowsPowerShellPath(), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], { signal });
+  if (result.aborted)
+    throw abortedError();
+  const parsed = parseWindowsPickerOutput(result.stdout);
+  if (parsed)
+    return parsed;
+  const detail = cleanProcessMessage(result.stderr) || cleanProcessMessage(result.failure ?? "");
+  throw new Error(detail ? `Couldn't open the folder picker: ${detail}` : "Couldn't open the folder picker.");
+}
+async function pickMacFolder(signal, run) {
+  const result = await run("osascript", ["-e", `POSIX path of (choose folder with prompt "${PICKER_TITLE}")`], { signal });
+  if (result.aborted)
+    throw abortedError();
+  if (result.notFound)
+    throw new Error("Couldn't open the folder picker: osascript is not available.");
+  if (result.code === 0) {
+    const path = result.stdout.trim();
+    if (path)
+      return { status: "picked", path };
+  }
+  const detail = cleanProcessMessage(result.stderr) || cleanProcessMessage(result.failure ?? "");
+  if (/user cancel|\(-128\)|execution was stopped/i.test(detail))
+    return { status: "cancelled" };
+  throw new Error(detail ? `Couldn't open the folder picker: ${detail}` : "Couldn't open the folder picker.");
+}
+async function pickLinuxFolder(signal, run) {
+  const home = process.env.HOME || process.env.USERPROFILE || ".";
+  const pickers = [
+    { command: "zenity", args: ["--file-selection", "--directory", `--title=${PICKER_TITLE}`] },
+    { command: "kdialog", args: ["--getexistingdirectory", home, "--title", PICKER_TITLE] }
+  ];
+  for (const picker of pickers) {
+    const result = await run(picker.command, picker.args, { signal });
+    if (result.aborted)
+      throw abortedError();
+    if (result.notFound)
+      continue;
+    if (result.code === 0) {
+      const path = result.stdout.trim();
+      if (path)
+        return { status: "picked", path };
+    }
+    const detail = cleanProcessMessage(result.stderr) || cleanProcessMessage(result.failure ?? "");
+    if (result.code === 1 && !detail)
+      return { status: "cancelled" };
+    throw new Error(detail ? `Couldn't open the folder picker: ${detail}` : "Couldn't open the folder picker.");
+  }
+  throw new Error("Couldn't open the folder picker: install zenity or kdialog to choose a folder.");
+}
+async function pickNativeFolder(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const run = options.run ?? runProcess;
+  if (platform === "win32")
+    return pickWindowsFolder(options.signal, run);
+  if (platform === "darwin")
+    return pickMacFolder(options.signal, run);
+  return pickLinuxFolder(options.signal, run);
+}
+
 // src/service/store.ts
 import { mkdir as mkdir2, open as open2, readFile as readFile7, rename as rename2, unlink as unlink2 } from "node:fs/promises";
-import { join as join5 } from "node:path";
+import { join as join6 } from "node:path";
 class StateWriteError extends Error {
   constructor(message) {
     super(message);
@@ -3038,7 +3452,7 @@ class StateStore {
   tempCounter = 0;
   constructor(dataDir) {
     this.dataDir = dataDir;
-    this.filePath = join5(dataDir, "state.json");
+    this.filePath = join6(dataDir, "state.json");
   }
   get storageError() {
     return this.storageProblem;
@@ -3111,7 +3525,7 @@ class StateStore {
 `;
     await mkdir2(this.dataDir, { recursive: true });
     this.tempCounter += 1;
-    const tempPath = join5(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
+    const tempPath = join6(this.dataDir, `state.json.${process.pid}.${this.tempCounter}.tmp`);
     let handle = null;
     try {
       handle = await open2(tempPath, "wx", 384);
@@ -3223,7 +3637,7 @@ function methodNotAllowed(res, allowed) {
   sendJson(res, 405, { ok: false, code: "METHOD_NOT_ALLOWED", error: `Method not allowed. Use ${allowed.join(" or ")}.` }, { Allow: allowed.join(", ") });
 }
 async function handleRequest(req, res, options) {
-  const { service, token } = options;
+  const { service, token, picker } = options;
   if (!isAuthorized(req, token)) {
     sendJson(res, 401, { ok: false, code: "UNAUTHORIZED", error: "Unauthorized." });
     return;
@@ -3281,6 +3695,30 @@ async function handleRequest(req, res, options) {
       const friendly = message.startsWith("OpenChamber's local API is unreachable") ? "Couldn't reach OpenChamber to add the project. Make sure the desktop app is running." : message.startsWith("OpenChamber desktop port") ? "Couldn't find OpenChamber's local server. Make sure the desktop app is running." : message || "Couldn't add the project.";
       throw new KanbanError("PROJECT_ADD_FAILED", friendly, 502);
     }
+    return;
+  }
+  if (path === "/projects/pick") {
+    if (method !== "POST")
+      return methodNotAllowed(res, ["POST"]);
+    await readBody(req);
+    const started = picker.start();
+    sendJson(res, 202, { ok: true, pickId: started.pickId });
+    return;
+  }
+  const projectPickMatch = /^\/projects\/pick\/([^/]+)$/.exec(path);
+  if (projectPickMatch) {
+    if (method !== "GET")
+      return methodNotAllowed(res, ["GET"]);
+    let pickId;
+    try {
+      pickId = decodeURIComponent(projectPickMatch[1] ?? "");
+    } catch {
+      throw new KanbanError("VALIDATION", "Folder picker ID is not valid URL encoding.", 400);
+    }
+    if (!pickId || pickId.length > 128)
+      throw new KanbanError("VALIDATION", "Folder picker ID is invalid.", 400);
+    const result = await picker.poll(pickId);
+    sendJson(res, 200, { ok: true, ...result });
     return;
   }
   if (path === "/reconcile") {
@@ -3518,8 +3956,10 @@ function errorResponse(error) {
 }
 function createHttpServer(options) {
   const log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
-  return http.createServer((req, res) => {
-    handleRequest(req, res, options).catch((error) => {
+  const picker = options.picker ?? new ProjectPickerManager;
+  const resolved = { ...options, picker };
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res, resolved).catch((error) => {
       if (!(error instanceof KanbanError) && !(error instanceof BodyTooLargeError)) {
         log(`Request ${req.method ?? "?"} ${req.url ?? "?"} failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
       }
@@ -3531,6 +3971,8 @@ function createHttpServer(options) {
       sendJson(res, mapped.status, mapped.body);
     });
   });
+  server.on("close", () => picker.shutdown());
+  return server;
 }
 
 // src/service/main.ts

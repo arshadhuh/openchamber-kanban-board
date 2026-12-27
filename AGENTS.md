@@ -35,13 +35,14 @@ Kanban Board is an OpenChamber rail-panel extension (`openchamber.id = kanban-bo
   - `sessions.ts` — reads OpenChamber sessions and projects for sidebar sync.
   - `models.ts` — reads and compacts OpenChamber's model catalog.
   - `projects.ts` — adds a project folder through OpenChamber's local API.
+  - `project-picker.ts` — native OS folder picker (Windows PowerShell/IFileDialog, macOS osascript, Linux zenity/kdialog) and the in-memory pick-job manager/poll endpoints.
   - `dictation.ts` — proxies recorded audio to OpenChamber's dictation WebSocket.
   - `defaults.ts` — reads OpenChamber defaults/agents/settings; desktop port parsing.
   - `agents.ts` — discovers agents from OpenCode config files.
 - `src/panel/` — `main.ts` (panel UI/state), `dom.ts` (DOM helpers, icons, anchored menus).
 - `panel/` — committed built bundles and static assets the extension serves (`main.js`, `index.html`, `styles.css`, icons).
 - `service/` — committed built service bundle (`main.js`).
-- `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`.
+- `test/` — Bun unit tests: `domain.test.ts`, `attachments.test.ts`, `work.test.ts`, `sessions.test.ts`, `defaults.test.ts`, `agents.test.ts`, `dictation.test.ts`, `models.test.ts`, `projects.test.ts`, `project-picker.test.ts`, `picker-http.test.ts`, `panel-sandbox.test.ts`.
 - `scripts/` — `build.ts` (guest bundle builds), `smoke.ts` (end-to-end loopback service smoke test with mock host/local API, sections 1–14).
 - `docs/screenshots/` — README screenshots generated from the current built panel in the mock harness.
 - `AGENTS.md` — this file. `README.md` — user-facing page. `.github/workflows/check.yml` — CI typecheck, unit tests, package check, smoke.
@@ -125,9 +126,11 @@ Mirrors OpenChamber's sidebar session state across all projects; backfills on re
 ## Adding a project from the modal
 
 - `+` button (`#kb-add-project`) sits in `.project-picker-row` beside the Project chip (`#kb-project`), enabled only on Draft/Ready and locks once work starts.
-- Opens inline `#kb-project-add-panel` with folder path input (`#kb-project-add-input`), Cancel, Add project; Enter submits; Esc/Cancel closes only the panel; errors stay inline; busy state disables controls.
-- Panel calls service `POST /projects/add`; service calls OpenChamber local API `POST /api/openchamber/directory` with `{ path }`. Response carries `{ success, path, settings }`; service returns `{ ok: true, path, project: { id, label, directory } }` using the matching row from `settings.projects` or a `path_<base64url>` fallback. Panel refreshes `host.listProjects()`, selects the new project on the card, and auto-saves without creating a blank card.
-- Inline path input is used instead of OpenChamber's directory-explorer dialog because the guest SDK only exposes reading projects and the host dialog belongs to the host window. If local API is unreachable or protected by UI password, panel shows the error and leaves the card unchanged.
+- Clicking `+` behaves like Attach, but for a folder: it opens the system folder picker directly (no inline path input or panel). While choosing or adding, the button shows a spinner, the Project chip and other modal actions are disabled, and the modal stays open; a cancelled dialog leaves the card unchanged.
+- Panel calls `POST /projects/pick` to start a picker job, then long-polls `GET /projects/pick/:pickId` (the service holds a pending poll for up to 10 s, under the host's 20 s text timeout) until `picked`, `cancelled`, or an error. Only one picker can be open at a time (`PICKER_IN_FLIGHT`, 409). Finished jobs are one-shot and forgotten after the result is read; service shutdown aborts the active dialog.
+- The service opens the OS picker on the machine running OpenChamber: Windows uses hidden PowerShell with the modern `IFileDialog` (`FOS_PICKFOLDERS`, owned by OpenChamber's main window) and falls back to WinForms `FolderBrowserDialog`; macOS uses `osascript` `choose folder`; Linux uses `zenity --file-selection --directory` or `kdialog --getexistingdirectory`. Output paths are read as UTF-8 (base64 on Windows).
+- After a folder is picked, panel calls `POST /projects/add`; service calls OpenChamber local API `POST /api/openchamber/directory` with `{ path }`. Response carries `{ success, path, settings }`; service returns `{ ok: true, path, project: { id, label, directory } }` using the matching row from `settings.projects` or a `path_<base64url>` fallback. Panel refreshes `host.listProjects()`, selects the new project on the card, and auto-saves without creating a blank card. Errors show under the Project row (`.project-add-error`) and leave the card unchanged.
+- The picker lives in the service because the guest SDK exposes no folder-picker call and a sandboxed web folder input cannot give an absolute path (Electron removed `File.path`). If the picker cannot open (for example a headless Linux host without zenity/kdialog, or OpenChamber's local API is unreachable), the panel shows the error and leaves the card unchanged.
 
 ## Marking Done in OpenChamber
 
@@ -186,6 +189,8 @@ The service listens on `127.0.0.1:$OPENCHAMBER_SERVICE_PORT` and requires `Autho
 | `GET /attachments/:id/content` | — | `200` raw bytes with attachment `Content-Type` |
 | `GET /attachments/:id` | — | `200 { ok: true, attachment, dataUrl }` for files ≤5 MiB (inline preview fallback) |
 | `POST /projects/add` | `{ path }` | `200 { ok: true, path, project: { id, label, directory } }` — adds folder to OpenChamber projects via local API |
+| `POST /projects/pick` | — | `202 { ok: true, pickId }` — starts the native OS folder picker; one active picker at a time |
+| `GET /projects/pick/:pickId` | — | `200 { ok: true, status: 'pending' }` (after holding the poll up to 10 s), `200 { ok: true, status: 'picked', path }`, or `200 { ok: true, status: 'cancelled' }`; terminal results remove the job |
 | `POST /reconcile` | — | `200 { ok: true, checked, changed, changedIds, errors, notice }` |
 | `POST /dictation/transcribe` | raw `audio/pcm;rate=16000;bits=16` bytes (≤8 MiB), or `{ audioBase64 }` JSON (≤12 MiB) | `200 { ok: true, text }` |
 | `POST /session-events` | OpenChamber session event wire body | `200 { ok: true }` or `200 { ok: false, error }`; malformed body `400` |
@@ -193,11 +198,11 @@ The service listens on `127.0.0.1:$OPENCHAMBER_SERVICE_PORT` and requires `Autho
 Errors use `{ ok: false, code, error }`:
 
 - `400` validation (`VALIDATION`, `TOO_MANY_ATTACHMENTS`)
-- `404` missing card/attachment (`NOT_FOUND`, `ATTACHMENT_MISSING`)
-- `409` conflicts/locks (`REVISION_CONFLICT`, `CARD_LOCKED`, `INVALID_TRANSITION`, `START_IN_FLIGHT`, `ALREADY_STARTED`, `STATE_UNREADABLE`, `DICTATION_DISABLED`, `DICTATION_NOT_CONFIGURED`)
+- `404` missing card/attachment/picker job (`NOT_FOUND`, `ATTACHMENT_MISSING`)
+- `409` conflicts/locks (`REVISION_CONFLICT`, `CARD_LOCKED`, `INVALID_TRANSITION`, `START_IN_FLIGHT`, `ALREADY_STARTED`, `PICKER_IN_FLIGHT`, `STATE_UNREADABLE`, `DICTATION_DISABLED`, `DICTATION_NOT_CONFIGURED`)
 - `413` oversized body/attachment (`PAYLOAD_TOO_LARGE`, `ATTACHMENT_TOO_LARGE`, `ATTACHMENTS_TOO_LARGE`)
 - `500` storage write failure / internal error
-- `502`/`503`/`504` for OpenChamber failures and timeouts (`PROJECT_ADD_FAILED`, `DICTATION_FAILED`, `DICTATION_UNAVAILABLE`, `DICTATION_MODEL_DOWNLOADING`, `DICTATION_TIMEOUT`)
+- `502`/`503`/`504` for OpenChamber/picker failures and timeouts (`PROJECT_ADD_FAILED`, `PROJECT_PICK_FAILED`, `SERVICE_SHUTTING_DOWN`, `DICTATION_FAILED`, `DICTATION_UNAVAILABLE`, `DICTATION_MODEL_DOWNLOADING`, `DICTATION_TIMEOUT`)
 
 ## OpenChamber host and local API calls
 
@@ -219,7 +224,7 @@ Local desktop API calls (base `http://127.0.0.1:<desktopLocalPort>`):
 
 ## Decisions and limits
 
-- No background timers/polling loops, schedules, database, or runtime dependencies beyond bundled SDK helpers. Short-lived timers exist only for dictation clock/timeouts/2-minute cap.
+- No background timers/polling loops, schedules, database, or runtime dependencies beyond bundled SDK helpers. Short-lived timers exist only for dictation clock/timeouts/2-minute cap and folder-picker poll waits/process lifetime. The project folder picker runs on the OpenChamber host machine; a remote/headless server needs zenity or kdialog on Linux.
 - Auto-imported sessions skip chat/child/archived/untracked/pinned rules as documented above; `sessionWorkEnabled` off disables In work imports.
 - `turn-started` cannot tell a typed prompt from answering a question, a retry, or an automatic continuation; all count as a new turn.
 - Session events are at-most-once and not replayed after downtime. Reconciliation restores busy/idle/waiting state, but a failure during downtime can appear as Finished.
@@ -228,7 +233,8 @@ Local desktop API calls (base `http://127.0.0.1:<desktopLocalPort>`):
 
 ## Testing notes
 
-- `scripts/smoke.ts` covers every route, failure path, mark transition, sidebar sync, dictation, attachment upload/lock/start/cleanup, add project, restart persistence, and corruption guard (sections 1–14).
-- When present locally, `.scratch/ui-harness` boots the built `service/main.js` and serves the built `panel/` against a mock OpenChamber host. It supports forced start success/failure/hold, session status control, session events, dictation WebSocket mock, model picker mock, project directory mock, and screenshot generation.
-- Those browser tests assert Composer layout, dark menus, model-aware Thinking and resets, auto-save flush/create/blank rules, attachment and dictation flows, add-project flow, and layout/overflow checks.
+- `scripts/smoke.ts` covers every route, failure path, mark transition, sidebar sync, dictation, attachment upload/lock/start/cleanup, add project, restart persistence, and corruption guard (sections 1–14), including picker route validation.
+- `test/project-picker.test.ts` covers native picker command orchestration/output parsing for Windows/macOS/Linux and the pick-job manager; `test/picker-http.test.ts` covers the picker HTTP routes end-to-end.
+- When present locally, `.scratch/ui-harness` boots the built `service/main.js` and serves the built `panel/` against a mock OpenChamber host. It supports forced start success/failure/hold, session status control, session events, dictation WebSocket mock, model picker mock, project directory mock, mocked folder picker results, and screenshot generation.
+- Those browser tests assert Composer layout, dark menus, model-aware Thinking and resets, auto-save flush/create/blank rules, attachment and dictation flows, add-project flow (native picker start/poll via the proxy, busy state, cancel, errors, selection), and layout/overflow checks.
 - CI (`check.yml`) runs typecheck, unit tests, `openchamber-guest-check`, and service smoke test.

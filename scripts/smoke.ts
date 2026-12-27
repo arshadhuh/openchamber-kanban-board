@@ -1666,6 +1666,12 @@ async function main(): Promise<void> {
     assert.equal(reply.json.error, 'Directory does not exist.');
     openChamberApi.state.projectAddError = null;
 
+    reply = await request(service, token, 'GET', '/projects/pick');
+    assert.equal(reply.status, 405);
+    reply = await request(service, token, 'GET', '/projects/pick/unknown');
+    assert.equal(reply.status, 404);
+    assert.equal(reply.json.code, 'NOT_FOUND');
+
     console.log('Smoke test passed: every route, failure path, mark transition, sidebar sync, dictation, attachments, project add, restart, and corruption guard is healthy.');
   } catch (error) {
     for (const proc of opened) {

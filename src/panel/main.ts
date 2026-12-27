@@ -406,6 +406,18 @@ type AddProjectResponse = {
   };
 };
 
+type PickProjectStartResponse = {
+  ok: true;
+  pickId: string;
+};
+
+type PickProjectPollResponse =
+  | { ok: true; status: 'pending' }
+  | { ok: true; status: 'picked'; path?: string }
+  | { ok: true; status: 'cancelled' };
+
+type ProjectAddPhase = 'idle' | 'picking' | 'adding';
+
 function getProjectChoices(): ProjectChoice[] {
   const choices: ProjectChoice[] = [{ id: CHATS_SCOPE.id, label: CHATS_SCOPE.label, kind: 'chats' }];
   for (const project of projects) {
@@ -1693,13 +1705,8 @@ type EditorView = {
   projectTriggerBtn: HTMLButtonElement;
   projectName: HTMLSpanElement;
   projectAddBtn: HTMLButtonElement;
-  projectAddPanel: HTMLDivElement;
-  projectAddInput: HTMLInputElement;
   projectAddError: HTMLParagraphElement;
-  projectAddSubmit: HTMLButtonElement;
-  projectAddCancel: HTMLButtonElement;
-  projectAddOpen: boolean;
-  projectAddBusy: boolean;
+  projectAddPhase: ProjectAddPhase;
   modelValue: HTMLElement | null;
   modelBadge: HTMLSpanElement | null;
   modelChevron: HTMLSpanElement | null;
@@ -2575,9 +2582,8 @@ function openEditorOverlay(): void {
       disabled: !projectEditable,
       title: 'Add project',
       'aria-label': 'Add project',
-      'aria-expanded': 'false',
-      'aria-controls': 'kb-project-add-panel',
-      onClick: () => toggleProjectAddPanel(),
+      'aria-busy': 'false',
+      onClick: () => void startProjectAdd(),
     },
     icon('plus', 14),
   );
@@ -2596,61 +2602,7 @@ function openEditorOverlay(): void {
     projectName,
     icon('chevron', 11, 'project-pick-chevron'),
   );
-  const projectAddInput = h('input', {
-    class: 'text-input project-add-input',
-    id: 'kb-project-add-input',
-    type: 'text',
-    placeholder: 'Folder path',
-    'aria-label': 'Project folder path',
-    autocomplete: 'off',
-    spellcheck: false,
-    onInput: () => {
-      const view = editorView;
-      if (!view) return;
-      view.projectAddError.textContent = '';
-      syncProjectAddDom();
-    },
-    onKeyDown: (event) => {
-      if (event.key === 'Enter' && !event.isComposing) {
-        event.preventDefault();
-        void submitProjectAdd();
-      }
-    },
-  });
   const projectAddError = h('p', { class: 'field-error project-add-error', hidden: true });
-  const projectAddCancel = h(
-    'button',
-    {
-      class: 'btn btn-sm btn-secondary project-add-cancel',
-      type: 'button',
-      onClick: () => closeProjectAddPanel(true),
-    },
-    h('span', { text: 'Cancel' }),
-  );
-  const projectAddSubmit = h(
-    'button',
-    {
-      class: 'btn btn-sm btn-primary project-add-submit',
-      type: 'button',
-      onClick: () => void submitProjectAdd(),
-    },
-    h('span', { text: 'Add project' }),
-  );
-  const projectAddPanel = h(
-    'div',
-    {
-      class: 'project-add-panel',
-      id: 'kb-project-add-panel',
-      role: 'group',
-      'aria-label': 'Add project',
-      hidden: true,
-    },
-    h('label', { class: 'micro project-add-label', htmlFor: 'kb-project-add-input', text: 'Add project' }),
-    projectAddInput,
-    h('p', { class: 'project-add-hint', text: 'Enter a folder path to add it to OpenChamber.' }),
-    projectAddError,
-    h('div', { class: 'project-add-actions' }, projectAddCancel, projectAddSubmit),
-  );
   const projectField = registerField(
     'project',
     h(
@@ -2659,7 +2611,7 @@ function openEditorOverlay(): void {
       h('span', { class: 'micro project-label', text: 'Project' }),
       h('div', { class: 'project-picker-row' }, projectTriggerBtn, projectAddBtn),
       makeError('project'),
-      projectAddPanel,
+      projectAddError,
     ),
   );
 
@@ -2947,10 +2899,6 @@ function openEditorOverlay(): void {
       event.preventDefault();
       event.stopPropagation();
       if (closeActiveMenu(true)) return;
-      if (editorView?.projectAddOpen) {
-        if (!editorView.projectAddBusy) closeProjectAddPanel(true);
-        return;
-      }
       if (dictation) {
         cancelDictation();
         return;
@@ -2978,13 +2926,8 @@ function openEditorOverlay(): void {
     projectTriggerBtn,
     projectName,
     projectAddBtn,
-    projectAddPanel,
-    projectAddInput,
     projectAddError,
-    projectAddSubmit,
-    projectAddCancel,
-    projectAddOpen: false,
-    projectAddBusy: false,
+    projectAddPhase: 'idle',
     modelValue,
     modelBadge,
     modelChevron,
@@ -3027,61 +2970,26 @@ function syncProjectAddDom(): void {
   const locked = e.closing;
   const editable = e.column === 'draft' || e.column === 'ready';
   const disabled = locked || !editable;
-  if (disabled && view.projectAddOpen && !view.projectAddBusy) {
-    view.projectAddOpen = false;
-    view.projectAddError.textContent = '';
-    view.projectAddInput.value = '';
-  }
-  view.projectAddBtn.disabled = disabled || view.projectAddBusy;
-  view.projectAddBtn.setAttribute('aria-expanded', view.projectAddOpen ? 'true' : 'false');
+  const busy = view.projectAddPhase !== 'idle';
+  view.projectAddBtn.disabled = disabled || busy;
+  view.projectAddBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
   view.projectAddBtn.title = disabled
     ? e.column === 'done'
       ? 'Project is read-only on Done cards.'
       : 'Project locked once work starts.'
-    : view.projectAddBusy
-      ? 'Adding project…'
-      : 'Add project';
-  view.projectAddPanel.hidden = !view.projectAddOpen;
-  view.projectAddInput.disabled = view.projectAddBusy;
-  view.projectAddCancel.disabled = view.projectAddBusy;
-  view.projectAddSubmit.disabled = view.projectAddBusy || !view.projectAddInput.value.trim();
-  clear(view.projectAddSubmit);
-  if (view.projectAddBusy) {
-    view.projectAddSubmit.append(
-      h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }),
-      h('span', { text: 'Adding…' }),
-    );
+    : view.projectAddPhase === 'picking'
+      ? 'Choosing folder…'
+      : view.projectAddPhase === 'adding'
+        ? 'Adding project…'
+        : 'Add project';
+  view.projectAddBtn.setAttribute('aria-label', view.projectAddBtn.title);
+  clear(view.projectAddBtn);
+  if (busy) {
+    view.projectAddBtn.append(h('span', { class: 'mini-spinner', 'aria-hidden': 'true' }));
   } else {
-    view.projectAddSubmit.append(h('span', { text: 'Add project' }));
+    view.projectAddBtn.append(icon('plus', 14));
   }
   view.projectAddError.hidden = !view.projectAddError.textContent;
-}
-
-function toggleProjectAddPanel(): void {
-  const e = editor;
-  const view = editorView;
-  if (!e || !view || e.closing || view.projectAddBusy) return;
-  if (e.column !== 'draft' && e.column !== 'ready') return;
-  if (view.projectAddOpen) {
-    closeProjectAddPanel(true);
-    return;
-  }
-  closeActiveMenu();
-  view.projectAddOpen = true;
-  view.projectAddInput.value = '';
-  view.projectAddError.textContent = '';
-  syncProjectAddDom();
-  view.projectAddInput.focus();
-}
-
-function closeProjectAddPanel(restoreFocus = true): void {
-  const view = editorView;
-  if (!view || !view.projectAddOpen || view.projectAddBusy) return;
-  view.projectAddOpen = false;
-  view.projectAddInput.value = '';
-  view.projectAddError.textContent = '';
-  syncProjectAddDom();
-  if (restoreFocus && view.projectAddBtn.isConnected) view.projectAddBtn.focus();
 }
 
 async function refreshProjectsAfterAdd(): Promise<void> {
@@ -3118,28 +3026,45 @@ function resolveAddedProject(result: AddProjectResponse): ProjectScope | null {
   return { id: fallbackId, label };
 }
 
-async function submitProjectAdd(): Promise<void> {
+async function waitForPickedFolder(e: EditorState, view: EditorView, pickId: string): Promise<string | null> {
+  for (;;) {
+    if (editor !== e || editorView !== view || e.closing) return null;
+    const result = await api<PickProjectPollResponse>('GET', `/projects/pick/${encodeURIComponent(pickId)}`);
+    if (result.status === 'picked') {
+      const path = (result.path ?? '').trim();
+      if (!path) throw new Error("The folder picker didn't return a folder.");
+      return path;
+    }
+    if (result.status === 'cancelled') return null;
+    if (editor !== e || editorView !== view || e.closing) return null;
+  }
+}
+
+async function startProjectAdd(): Promise<void> {
   const e = editor;
   const view = editorView;
-  if (!e || !view || e.closing || view.projectAddBusy) return;
+  if (!e || !view || e.closing || view.projectAddPhase !== 'idle') return;
   if (e.column !== 'draft' && e.column !== 'ready') return;
-  const requestedPath = view.projectAddInput.value.trim();
-  if (!requestedPath) {
-    view.projectAddError.textContent = 'Enter a folder path.';
-    syncProjectAddDom();
-    view.projectAddInput.focus();
-    return;
-  }
-  view.projectAddBusy = true;
+  closeActiveMenu();
   view.projectAddError.textContent = '';
-  syncProjectAddDom();
+  view.projectAddPhase = 'picking';
+  syncEditorDom();
   try {
+    const started = await api<PickProjectStartResponse>('POST', '/projects/pick', {});
+    const requestedPath = await waitForPickedFolder(e, view, started.pickId);
+    if (editor !== e || editorView !== view || e.closing) return;
+    if (!requestedPath) {
+      view.projectAddPhase = 'idle';
+      syncEditorDom();
+      if (view.projectAddBtn.isConnected) view.projectAddBtn.focus();
+      return;
+    }
+    view.projectAddPhase = 'adding';
+    syncEditorDom();
     const result = await api<AddProjectResponse>('POST', '/projects/add', { path: requestedPath });
     await refreshProjectsAfterAdd();
     if (editor !== e || editorView !== view || e.closing) return;
-    view.projectAddBusy = false;
-    view.projectAddOpen = false;
-    view.projectAddInput.value = '';
+    view.projectAddPhase = 'idle';
     view.projectAddError.textContent = '';
     const scope = resolveAddedProject(result);
     if (scope) {
@@ -3153,17 +3078,16 @@ async function submitProjectAdd(): Promise<void> {
       }
       view.projectTriggerBtn.focus();
     } else {
-      view.projectAddOpen = true;
       view.projectAddError.textContent = "OpenChamber added the folder, but this project isn't in the project list yet.";
-      syncProjectAddDom();
+      syncEditorDom();
       view.projectAddBtn.focus();
     }
   } catch (error) {
     if (editor !== e || editorView !== view) return;
-    view.projectAddBusy = false;
+    view.projectAddPhase = 'idle';
     view.projectAddError.textContent = errorText(error);
-    syncProjectAddDom();
-    view.projectAddInput.focus();
+    syncEditorDom();
+    if (view.projectAddBtn.isConnected) view.projectAddBtn.focus();
   }
 }
 
@@ -3171,7 +3095,6 @@ function openProjectEditorMenu(): void {
   const e = editor;
   const trigger = editorView?.projectTriggerBtn;
   if (!e || !trigger || e.closing || trigger.disabled) return;
-  if (editorView?.projectAddOpen) closeProjectAddPanel(false);
   const choices = getProjectChoices();
   const items: MenuItem[] = [];
   const stillExists = choices.some((choice) => choice.id === e.project.id);
@@ -3204,6 +3127,7 @@ function openProjectEditorMenu(): void {
       }
       owner.project = scope;
       owner.errors.project = undefined;
+      if (editorView) editorView.projectAddError.textContent = '';
       syncEditorDom();
       scheduleEditorSave(0);
       editorView?.projectTriggerBtn.focus();
@@ -3382,16 +3306,18 @@ function syncEditorDom(): void {
   if (view.promptInput.value !== e.prompt) view.promptInput.value = e.prompt;
   view.promptInput.readOnly = !promptEditable || locked;
 
-  const projectDisabled = locked || !projectEditable || view.projectAddBusy;
+  const projectDisabled = locked || !projectEditable || view.projectAddPhase !== 'idle';
   const projectText = `${e.project.label || e.project.id}${isProjectUnavailable(e.project.id) ? ' (unavailable)' : ''}`;
   view.projectTriggerBtn.disabled = projectDisabled;
   view.projectTriggerBtn.classList.toggle('is-disabled', projectDisabled);
   view.projectTriggerBtn.title = projectDisabled
-    ? view.projectAddBusy
-      ? 'Adding project…'
-      : e.column === 'done'
-        ? 'Project is read-only on Done cards.'
-        : 'Project locked once work starts.'
+    ? view.projectAddPhase === 'picking'
+      ? 'Choosing project folder…'
+      : view.projectAddPhase === 'adding'
+        ? 'Adding project…'
+        : e.column === 'done'
+          ? 'Project is read-only on Done cards.'
+          : 'Project locked once work starts.'
     : 'Change project';
   view.projectTriggerBtn.setAttribute('aria-label', `Choose project. Current: ${projectText}`);
   if (view.projectName) {
@@ -3499,9 +3425,9 @@ function syncEditorDom(): void {
     view.saveStateText.textContent = e.saving ? 'Saving…' : failed ? 'Not saved' : 'Saved';
   }
 
-  view.closeBtn.disabled = locked || e.pickingModel;
+  view.closeBtn.disabled = locked || e.pickingModel || view.projectAddPhase !== 'idle';
   for (const actionBtn of [view.openSessionBtn, view.retryBtn, view.deleteBtn]) {
-    if (actionBtn) actionBtn.disabled = e.saving || e.pickingModel || locked;
+    if (actionBtn) actionBtn.disabled = e.saving || e.pickingModel || view.projectAddPhase !== 'idle' || locked;
   }
   syncDictationDom();
   syncAttachmentDom();
@@ -3877,6 +3803,7 @@ async function performEditorSave(e: EditorState): Promise<boolean> {
 async function requestCloseEditor(restoreFocus = true): Promise<void> {
   const e = editor;
   if (!e || e.closing || e.pickingModel) return;
+  if (editorView && editorView.projectAddPhase !== 'idle') return;
   if (dictation) cancelDictation();
   e.closing = true;
   syncEditorDom();

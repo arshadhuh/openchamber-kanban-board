@@ -7,6 +7,7 @@ import { ATTACHMENT_MAX_BYTES, KanbanError, isRecord } from '../shared/domain.ts
 import { KanbanService } from './app.ts';
 import { createOpenChamberDictationTranscriber } from './dictation.ts';
 import { addOpenChamberProject } from './projects.ts';
+import { ProjectPickerManager } from './project-picker.ts';
 import { StateWriteError } from './store.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
@@ -122,14 +123,17 @@ export type HttpServerOptions = {
   service: KanbanService;
   token: string;
   log?: (message: string) => void;
+  picker?: ProjectPickerManager;
 };
+
+type ResolvedHttpServerOptions = HttpServerOptions & { picker: ProjectPickerManager };
 
 async function handleRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  options: HttpServerOptions,
+  options: ResolvedHttpServerOptions,
 ): Promise<void> {
-  const { service, token } = options;
+  const { service, token, picker } = options;
   if (!isAuthorized(req, token)) {
     sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: 'Unauthorized.' });
     return;
@@ -190,6 +194,29 @@ async function handleRequest(
           : message || "Couldn't add the project.";
       throw new KanbanError('PROJECT_ADD_FAILED', friendly, 502);
     }
+    return;
+  }
+
+  if (path === '/projects/pick') {
+    if (method !== 'POST') return methodNotAllowed(res, ['POST']);
+    await readBody(req);
+    const started = picker.start();
+    sendJson(res, 202, { ok: true, pickId: started.pickId });
+    return;
+  }
+
+  const projectPickMatch = /^\/projects\/pick\/([^/]+)$/.exec(path);
+  if (projectPickMatch) {
+    if (method !== 'GET') return methodNotAllowed(res, ['GET']);
+    let pickId: string;
+    try {
+      pickId = decodeURIComponent(projectPickMatch[1] ?? '');
+    } catch {
+      throw new KanbanError('VALIDATION', 'Folder picker ID is not valid URL encoding.', 400);
+    }
+    if (!pickId || pickId.length > 128) throw new KanbanError('VALIDATION', 'Folder picker ID is invalid.', 400);
+    const result = await picker.poll(pickId);
+    sendJson(res, 200, { ok: true, ...result });
     return;
   }
 
@@ -434,8 +461,10 @@ function errorResponse(error: unknown): { status: number; body: Record<string, u
 
 export function createHttpServer(options: HttpServerOptions): http.Server {
   const log = options.log ?? ((message) => console.error(`[kanban-board] ${message}`));
-  return http.createServer((req, res) => {
-    void handleRequest(req, res, options).catch((error) => {
+  const picker = options.picker ?? new ProjectPickerManager();
+  const resolved: ResolvedHttpServerOptions = { ...options, picker };
+  const server = http.createServer((req, res) => {
+    void handleRequest(req, res, resolved).catch((error) => {
       if (!(error instanceof KanbanError) && !(error instanceof BodyTooLargeError)) {
         log(`Request ${req.method ?? '?'} ${req.url ?? '?'} failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
       }
@@ -447,4 +476,6 @@ export function createHttpServer(options: HttpServerOptions): http.Server {
       sendJson(res, mapped.status, mapped.body);
     });
   });
+  server.on('close', () => picker.shutdown());
+  return server;
 }

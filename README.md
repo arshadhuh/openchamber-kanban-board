@@ -22,7 +22,7 @@ One board for every OpenChamber project, with your real sessions underneath.
 - **Turn a card into a session with a drag.** Move a Ready card to In Progress and OpenChamber starts the real session with the card's project, agent, model, and thinking level.
 - **See what needs you at a glance.** OpenChamber events move cards automatically. Questions and permission requests land in **Review · Needs input** and add a warning mark in the sidebar.
 - **Open work in one click.** Click a linked In Progress, Review, or Done card to jump straight to its OpenChamber session.
-- **Work across projects without switching context.** Every card has its own project chip. Use **+** beside it to add a new OpenChamber project without leaving the card.
+- **Work across projects without switching context.** Every card has its own project chip. Use **+** beside it to pick a new folder in the system folder picker and add it to OpenChamber without leaving the card.
 - **Use the models and agents you already configured.** Agent, Model, and Thinking menus show real OpenChamber options, and Thinking adapts to each model's supported levels.
 
 ## Two-way sync: why it changes everything
@@ -74,9 +74,9 @@ Pick a model and the Thinking menu shows that model's real levels from OpenChamb
 
 ### Add a project right from the card
 
-Click **+** beside the Project chip, paste a folder path, and the folder is added to OpenChamber and selected on the card.
+Click **+** beside the Project chip, choose a folder in the system folder picker, and the folder is added to OpenChamber and selected on the card.
 
-![Inline Add project panel open beneath the Project chip with a folder path entered](docs/screenshots/add-project.png)
+![Card modal with a newly added project selected on the Project chip](docs/screenshots/add-project.png)
 
 ## How it works
 
@@ -92,7 +92,7 @@ There is no files, network, notifications, transcript, or answer-reading permiss
 
 **Stable · desktop-first · MIT licensed · OpenChamber 2.12+**
 
-- Sidebar sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error; the board keeps working.
+- Sidebar sync, dictation, starting cards with attachments, and adding projects use OpenChamber's local desktop API. If it is unreachable or protected by a UI password, those actions show an error; the board keeps working. Adding a project opens your system's folder picker (on Linux it uses `zenity` or `kdialog`).
 - Card order is fixed within a row; drag moves cards between columns. No search, filters, auto-retry, or card-face action buttons in this version.
 - Full architecture, API reference, storage schema, and contributor notes live in [AGENTS.md](AGENTS.md).
 
@@ -108,7 +108,7 @@ In practice, yes — for planning and tracking work. The board mirrors sessions 
 
 ### Can I use it across multiple projects?
 
-Yes. Every card carries its own project chip (**Chats** or any added project). Add a project with **+** directly from the card modal.
+Yes. Every card carries its own project chip (**Chats** or any added project). Click **+** in the card modal and pick a folder in the system folder picker to add a project.
 
 ### Does moving a card to Done delete my session?
 
