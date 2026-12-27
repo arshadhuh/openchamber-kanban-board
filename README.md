@@ -74,9 +74,9 @@ Pick a model and the Thinking menu shows that model's real levels from OpenChamb
 
 ### Add a project right from the card
 
-Click **+** beside the Project chip, choose a folder in the system folder picker, and the folder is added to OpenChamber and selected on the card.
+Click **+** beside the Project chip. It opens your system's folder picker — like **Attach**, but for one folder — and the folder you choose is added to OpenChamber and selected on the card. No folder path to type.
 
-![Card modal with a newly added project selected on the Project chip](docs/screenshots/add-project.png)
+![Card modal with a newly added project selected on the Project chip after choosing it in the folder picker](docs/screenshots/add-project.png)
 
 ## How it works
 
